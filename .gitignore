@@ -29,3 +29,6 @@ obj_*/
 
 # Log mô phỏng cục bộ
 sim/logs/
+syn/out/
+syn/work/
+syn/yosys/work/
