@@ -1,29 +1,38 @@
 `timescale 1ns / 1ps
 
-// =====================================================================
-// isp_ingress: nhận luồng pixel RGB888 từ ISP (miền clk_isp), qua CDC
-// sang clk_sys, đóng gói thành từ 64-bit và sinh lệnh burst ghi DDR.
-//
-// Giao thức ISP (không có backpressure):
-//   isp_valid  : 1 pixel / chu kỳ khi = 1
-//   isp_data   : [7:0] R, [15:8] G, [23:16] B  (R ở byte thấp trong DDR)
-//   isp_sof    : pixel đầu tiên của khung
-//   isp_eol    : pixel cuối của mỗi dòng
-//
-// Xử lý lỗi:
-//  - Async FIFO đầy phía ISP: bỏ pixel tới SOF kế tiếp, gắn cờ err kèm SOF.
-//  - Phía sys kiểm tra 640 pixel/dòng, 480 dòng/khung; sai hoặc SOF sớm
-//    -> hủy khung: đệm 0 cho đủ burst dở dang, gửi lệnh WR_ABORT, bỏ tới SOF.
-//  - Không xin được buffer: bỏ cả khung (cnt_denied trong frame_buf_mgr).
-// =====================================================================
+/*
+ * =====================================================================
+ * isp_ingress - camera input: pixels -> CDC -> 64-bit words -> bursts
+ * ---------------------------------------------------------------------
+ * Receives the RGB888 pixel stream from the ISP (clk_isp domain), moves
+ * it to clk_sys through an async FIFO, packs it into 64-bit words and
+ * creates one DDR write burst command per 16 words.
+ *
+ * ISP protocol (no backpressure: the camera cannot be stalled):
+ *   isp_valid : one pixel per cycle when 1
+ *   isp_data  : [7:0] R, [15:8] G, [23:16] B  (R lands in the lowest byte in DDR)
+ *   isp_sof   : first pixel of a frame
+ *   isp_eol   : last pixel of each line
+ *
+ * Error handling:
+ *   - Async FIFO full on the ISP side: drop pixels until the next SOF and
+ *     flag an error together with that SOF.
+ *   - The sys side checks 640 pixels per line and 480 lines per frame. A
+ *     wrong count or an early SOF aborts the frame: the unfinished burst
+ *     is padded with zeros, a WR_ABORT command is sent, and pixels are
+ *     dropped until the next SOF.
+ *   - No buffer available at SOF: the whole frame is dropped
+ *     (cnt_denied in frame_buf_mgr).
+ * =====================================================================
+ */
 module isp_ingress
     import u02_pkg::*;
 #(
-    parameter int AFIFO_AW    = 4,     // async FIFO 16 pixel
-    parameter int WFIFO_DEPTH = 64,    // 64 từ = 4 burst
-    parameter int CFIFO_DEPTH = 8
+    parameter int AFIFO_AW    = 4,     /* async FIFO: 16 pixels */
+    parameter int WFIFO_DEPTH = 64,    /* data FIFO: 64 words = 4 bursts */
+    parameter int CFIFO_DEPTH = 8      /* command FIFO */
 )(
-    // ---- Miền clk_isp ----
+    /* ---- clk_isp domain ---- */
     input  logic        clk_isp,
     input  logic        rst_isp_n,
     input  logic        isp_valid,
@@ -31,17 +40,17 @@ module isp_ingress
     input  logic        isp_sof,
     input  logic        isp_eol,
 
-    // ---- Miền clk_sys ----
+    /* ---- clk_sys domain ---- */
     input  logic        clk,
     input  logic        rst_n,
-    input  logic        cfg_cap_enable,
+    input  logic        cfg_cap_enable,   /* CTRL.cap_enable */
 
-    // frame_buf_mgr
+    /* frame_buf_mgr */
     output logic        alloc_req,
     input  logic        alloc_ok,
     input  fb_idx_t     alloc_idx,
 
-    // Sang axi_master_wr (FWFT)
+    /* to axi_master_wr (FWFT) */
     output logic        wd_valid,
     input  logic        wd_ready,
     output logic [63:0] wd_data,
@@ -49,21 +58,22 @@ module isp_ingress
     input  logic        wc_ready,
     output u02_wr_cmd_t wc_cmd,
 
-    // Sự kiện thống kê (xung, miền clk_sys)
-    output logic        isp_ovf_evt,      // có pixel bị bỏ phía ISP vì FIFO đầy
-    output logic        frame_err_evt     // khung bị hủy vì sai số pixel/dòng
+    /* statistics pulses (clk_sys domain) */
+    output logic        isp_ovf_evt,      /* pixels were dropped on the ISP side (FIFO full) */
+    output logic        frame_err_evt     /* a frame was aborted (wrong pixel / line count) */
 );
 
-    // =================================================================
-    // 1. Miền clk_isp: đẩy vào async FIFO, bỏ pixel khi đầy
-    // =================================================================
+    /* =================================================================
+     * 1. clk_isp domain: push into the async FIFO, drop pixels when full
+     * ================================================================= */
     logic        af_wfull, dropping;
     logic        af_winc;
     logic [26:0] af_wdata;
 
     assign af_winc  = isp_valid && !af_wfull && (!dropping || isp_sof);
-    assign af_wdata = {dropping && isp_sof, isp_sof, isp_eol, isp_data};   // {err, sof, eol, pix}
+    assign af_wdata = {dropping && isp_sof, isp_sof, isp_eol, isp_data};   /* {err, sof, eol, pix} */
 
+    /* once the FIFO overflows, drop everything until the next SOF */
     always_ff @(posedge clk_isp or negedge rst_isp_n) begin
         if (!rst_isp_n) begin
             dropping <= 1'b0;
@@ -86,10 +96,10 @@ module isp_ingress
     wire        it_eol = af_rdata[24];
     wire [23:0] it_pix = af_rdata[23:0];
 
-    // =================================================================
-    // 2. Miền clk_sys
-    // =================================================================
-    // FIFO dữ liệu và lệnh sang axi_master_wr
+    /* =================================================================
+     * 2. clk_sys domain
+     * ================================================================= */
+    /* data and command FIFOs towards axi_master_wr */
     logic        wf_push, wf_full, wf_empty;
     logic [63:0] wf_din;
     logic        cf_push, cf_full, cf_empty;
@@ -109,26 +119,26 @@ module isp_ingress
     typedef enum logic [1:0] { S_WAIT_SOF, S_ACTIVE, S_ABORT, S_ABORT_CMD } st_t;
     st_t st;
 
-    logic [79:0] acc;          // bộ gom byte (tối đa 10 byte)
-    logic [3:0]  acc_cnt;
-    logic [9:0]  x;            // 0..639
-    logic [8:0]  y;            // 0..479
-    logic        expect_sof;   // pixel SOF của chính khung vừa cấp buffer
+    logic [79:0] acc;          /* byte packer (up to 10 bytes) */
+    logic [3:0]  acc_cnt;      /* bytes currently in acc */
+    logic [9:0]  x;            /* 0..639 */
+    logic [8:0]  y;            /* 0..479 */
+    logic        expect_sof;   /* the next pixel is the SOF of the frame just allocated */
     logic [31:0] base;
     fb_idx_t     buf_idx;
-    logic [3:0]  wib;          // số từ trong burst hiện tại
-    logic [12:0] burst_idx;    // 0..FRAME_BURSTS-1
+    logic [3:0]  wib;          /* words already in the current burst */
+    logic [12:0] burst_idx;    /* 0..FRAME_BURSTS-1 */
 
-    // ---- Đẩy từ 64-bit + sinh lệnh burst ----
+    /* ---- push 64-bit words and create burst commands ---- */
     wire last_word_of_burst = (wib == 4'd15);
     wire can_push_word      = !wf_full && (!last_word_of_burst || !cf_full);
     wire push_word_req      = (st == S_ABORT) ? (wib != 4'd0) : (acc_cnt >= 4'd8);
     wire push_word          = push_word_req && can_push_word;
 
-    // ---- Nhận pixel ----
+    /* ---- take pixels ---- */
     wire can_add    = (acc_cnt < 4'd8) || push_word;
     wire pix_avail  = !af_rempty;
-    wire premature  = it_sof && !expect_sof;                       // SOF khi khung chưa xong
+    wire premature  = it_sof && !expect_sof;                       /* SOF before the frame is complete */
     wire bad_line   = (it_eol && x != 10'd639) || (!it_eol && x == 10'd639);
     wire frame_end  = it_eol && (x == 10'd639) && (y == 9'd479);
 
@@ -143,19 +153,19 @@ module isp_ingress
             S_WAIT_SOF: begin
                 if (pix_avail) begin
                     if (it_sof && cfg_cap_enable && acc_cnt == 4'd0 && wib == 4'd0) begin
-                        alloc_req = 1'b1;               // cấp buffer; pixel SOF xử lý ở S_ACTIVE
-                        if (!alloc_ok) af_rinc = 1'b1;  // không có buffer: bỏ khung
+                        alloc_req = 1'b1;               /* ask for a buffer; the SOF pixel is used in S_ACTIVE */
+                        if (!alloc_ok) af_rinc = 1'b1;  /* no buffer: drop this frame */
                     end else if (!it_sof || !cfg_cap_enable) begin
-                        af_rinc = 1'b1;                 // bỏ pixel ngoài khung
+                        af_rinc = 1'b1;                 /* drop pixels outside a frame */
                     end
                 end
             end
             S_ACTIVE: begin
                 if (pix_avail && can_add) begin
                     if (premature) begin
-                        go_abort = 1'b1;                // giữ pixel SOF cho khung sau
+                        go_abort = 1'b1;                /* keep the SOF pixel for the next frame */
                     end else if (bad_line) begin
-                        af_rinc  = 1'b1;                // bỏ pixel lỗi
+                        af_rinc  = 1'b1;                /* drop the bad pixel */
                         go_abort = 1'b1;
                     end else begin
                         af_rinc  = 1'b1;
@@ -167,15 +177,15 @@ module isp_ingress
         endcase
     end
 
-    // Dữ liệu từ và lệnh
+    /* word data and commands */
     always_comb begin
         wf_push = push_word;
-        wf_din  = (st == S_ABORT) ? 64'h0 : acc[63:0];
+        wf_din  = (st == S_ABORT) ? 64'h0 : acc[63:0];   /* zero padding while aborting */
         cf_push = 1'b0;
         cf_din  = '0;
         if (push_word && last_word_of_burst) begin
             cf_push        = 1'b1;
-            cf_din.addr    = base + 32'({burst_idx, 7'b0});
+            cf_din.addr    = base + 32'({burst_idx, 7'b0});   /* base + burst_idx * 128 */
             cf_din.buf_idx = buf_idx;
             cf_din.kind    = (burst_idx == 13'(FRAME_BURSTS - 1) && st != S_ABORT) ? WR_DATA_LAST : WR_DATA;
         end else if (st == S_ABORT_CMD && !cf_full) begin
@@ -204,7 +214,7 @@ module isp_ingress
             isp_ovf_evt   <= af_rinc && it_err && it_sof;
             frame_err_evt <= go_abort;
 
-            // ---- Bộ gom byte ----
+            /* ---- byte packer: 3-byte pixels in, 8-byte words out ---- */
             begin : packer
                 logic [79:0] a;
                 logic [3:0]  c;
@@ -226,14 +236,14 @@ module isp_ingress
                 acc_cnt <= c;
             end
 
-            // ---- Đếm từ / burst ----
+            /* ---- word / burst counters ---- */
             if (push_word) begin
                 wib <= wib + 1'b1;
                 if (last_word_of_burst)
                     burst_idx <= burst_idx + 1'b1;
             end
 
-            // ---- FSM ----
+            /* ---- FSM ---- */
             case (st)
                 S_WAIT_SOF: begin
                     if (alloc_req && alloc_ok) begin
@@ -257,11 +267,11 @@ module isp_ingress
                         end else begin
                             x <= x + 1'b1;
                         end
-                        if (frame_end) st <= S_WAIT_SOF;   // từ cuối sẽ được đẩy nốt ở S_WAIT_SOF
+                        if (frame_end) st <= S_WAIT_SOF;   /* the last word is pushed out in S_WAIT_SOF */
                     end
                 end
                 S_ABORT: begin
-                    // đệm 0 cho tới hết burst dở dang
+                    /* pad with zeros until the unfinished burst is complete */
                     if (wib == 4'd0 || (push_word && last_word_of_burst))
                         st <= S_ABORT_CMD;
                 end

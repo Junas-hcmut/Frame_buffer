@@ -1,36 +1,40 @@
 `timescale 1ns / 1ps
 
-// =====================================================================
-// page_splitter (burst legalizer)
-//
-// Nhận 1 yêu cầu đọc {addr, len} (thường là 1 dòng ROI) và bẻ thành các
-// burst con, mỗi burst nằm trọn trong 1 khối căn lề BLK_BYTES (mặc định
-// 128 B = 16 beat x 8 B). Vì BLK_BYTES chia hết 4096 nên không burst nào
-// vượt ranh giới 4 KB của AXI.
-//
-//  - Mỗi chu kỳ phát tối đa 1 burst con; đầu ra đi qua thanh ghi.
-//  - s_req_ready và m_req_* đều lấy từ flip-flop (không có đường tổ hợp
-//    xuyên qua module theo chiều dữ liệu).
-//  - m_req_arlen = số beat - 1, đã tính cả byte lệch đầu (addr[2:0]).
-//  - eol / eof chỉ gắn vào burst con cuối cùng của yêu cầu.
-//  - Yêu cầu len = 0: được nhận rồi bỏ, phát xung err_zero_len
-//    (AXI không có burst rỗng). Upstream không nên sinh yêu cầu này.
-//  - Giữa hai yêu cầu có 1 chu kỳ trống; không ảnh hưởng thông lượng vì
-//    1 dòng ROI (<= 128 px) cần <= 128 chu kỳ để xuất ra, trong khi chỉ
-//    tạo <= 5 burst con.
-// =====================================================================
+/*
+ * =====================================================================
+ * page_splitter - burst legalizer
+ * ---------------------------------------------------------------------
+ * Takes one read request {addr, len} (normally one ROI row) and cuts it
+ * into sub-bursts. Each sub-burst lies entirely inside one aligned
+ * block of BLK_BYTES (default 128 B = 16 beats x 8 B). Because
+ * BLK_BYTES divides 4096, no burst can cross an AXI 4 KB boundary.
+ *
+ *   - At most one sub-burst per cycle; the output is registered.
+ *   - s_req_ready and m_req_* all come from flip-flops (no combinational
+ *     path through the module in the data direction).
+ *   - m_req_arlen = beats - 1, including the misaligned leading bytes
+ *     (addr[2:0]).
+ *   - eol / eof are attached only to the last sub-burst of a request.
+ *   - A request with len = 0 is accepted and dropped with an
+ *     err_zero_len pulse (AXI has no empty burst). Upstream should never
+ *     create one.
+ *   - There is one idle cycle between two requests. This costs no
+ *     throughput: one ROI row (<= 128 px) needs up to 128 cycles to be
+ *     streamed out, but produces at most 5 sub-bursts.
+ * =====================================================================
+ */
 module page_splitter
     import u02_pkg::*;
 #(
-    parameter int ADDR_WIDTH = AXI_ADDR_WIDTH,                  // 32
-    parameter int LEN_WIDTH  = 12,                              // tối đa 4095 B / yêu cầu
-    parameter int BUS_BYTES  = AXI_DATA_WIDTH / 8,              // 8
-    parameter int BLK_BYTES  = MAX_BURST_BEATS * BUS_BYTES      // 128
+    parameter int ADDR_WIDTH = AXI_ADDR_WIDTH,                  /* 32 */
+    parameter int LEN_WIDTH  = 12,                              /* up to 4095 B per request */
+    parameter int BUS_BYTES  = AXI_DATA_WIDTH / 8,              /* 8 */
+    parameter int BLK_BYTES  = MAX_BURST_BEATS * BUS_BYTES      /* 128 */
 )(
     input  logic                   clk,
     input  logic                   rst_n,
 
-    // Upstream: yêu cầu đọc 1 dòng
+    /* upstream: one row read request (from row_cmd_gen) */
     input  logic                   s_req_valid,
     output logic                   s_req_ready,
     input  logic [ADDR_WIDTH-1:0]  s_req_addr,
@@ -40,63 +44,63 @@ module page_splitter
     input  logic                   s_req_eol,
     input  logic                   s_req_eof,
 
-    // Downstream: burst con hợp lệ cho axi_master_rd
+    /* downstream: legal sub-bursts for axi_master_rd */
     output logic                   m_req_valid,
     input  logic                   m_req_ready,
     output logic [ADDR_WIDTH-1:0]  m_req_addr,
-    output logic [LEN_WIDTH-1:0]   m_req_len,      // 1..BLK_BYTES byte
-    output logic [7:0]             m_req_arlen,    // ARLEN = số beat - 1 (<= 15)
+    output logic [LEN_WIDTH-1:0]   m_req_len,      /* 1..BLK_BYTES bytes */
+    output logic [7:0]             m_req_arlen,    /* ARLEN = beats - 1 (<= 15) */
     output logic [7:0]             m_req_roi_id,
     output logic [7:0]             m_req_frame_id,
     output logic                   m_req_eol,
     output logic                   m_req_eof,
-    output logic                   m_req_first,    // burst con đầu tiên của yêu cầu
-    output logic                   m_req_last,     // burst con cuối cùng của yêu cầu
-    output logic                   m_req_split,    // yêu cầu bị bẻ thành >= 2 burst con
+    output logic                   m_req_first,    /* first sub-burst of the request */
+    output logic                   m_req_last,     /* last sub-burst of the request */
+    output logic                   m_req_split,    /* the request was cut into >= 2 sub-bursts */
 
-    output logic                   err_zero_len    // xung: nhận yêu cầu len = 0
+    output logic                   err_zero_len    /* pulse: a request with len = 0 was received */
 );
 
-    localparam int BLK_W = $clog2(BLK_BYTES);   // 7
-    localparam int OFF_W = $clog2(BUS_BYTES);   // 3
+    localparam int BLK_W = $clog2(BLK_BYTES);   /* 7 */
+    localparam int OFF_W = $clog2(BUS_BYTES);   /* 3 */
 
-    // ---------------- Kiểm tra tham số lúc mô phỏng ----------------
+    /* ---------------- parameter checks (simulation only) ---------------- */
     // synopsys translate_off
     initial begin
         if ((1 << BLK_W) != BLK_BYTES || BLK_BYTES > AXI_PAGE_BYTES || (AXI_PAGE_BYTES % BLK_BYTES) != 0)
-            $fatal(1, "page_splitter: BLK_BYTES=%0d phai la luy thua cua 2 va chia het %0d", BLK_BYTES, AXI_PAGE_BYTES);
+            $fatal(1, "page_splitter: BLK_BYTES=%0d must be a power of 2 that divides %0d", BLK_BYTES, AXI_PAGE_BYTES);
         if ((1 << OFF_W) != BUS_BYTES || BLK_BYTES < BUS_BYTES)
-            $fatal(1, "page_splitter: BUS_BYTES=%0d khong hop le", BUS_BYTES);
+            $fatal(1, "page_splitter: BUS_BYTES=%0d is not valid", BUS_BYTES);
         if (LEN_WIDTH <= BLK_W)
-            $fatal(1, "page_splitter: LEN_WIDTH=%0d phai > %0d", LEN_WIDTH, BLK_W);
+            $fatal(1, "page_splitter: LEN_WIDTH=%0d must be > %0d", LEN_WIDTH, BLK_W);
     end
     // synopsys translate_on
 
-    // ---------------- Trạng thái bộ sinh burst ----------------
-    logic                  gen_active;
-    logic [ADDR_WIDTH-1:0] cur_addr;
-    logic [LEN_WIDTH-1:0]  rem_len;
+    /* ---------------- burst generator state ---------------- */
+    logic                  gen_active;     /* a request is being cut */
+    logic [ADDR_WIDTH-1:0] cur_addr;       /* start of the next sub-burst */
+    logic [LEN_WIDTH-1:0]  rem_len;        /* bytes still to cover */
     logic [7:0]            roi_q, frame_q;
     logic                  eol_q, eof_q, first_q;
 
-    // Số byte còn lại tới hết khối hiện tại: 1..BLK_BYTES
+    /* bytes left until the end of the current block: 1..BLK_BYTES */
     wire [BLK_W:0]     to_blk  = (BLK_W+1)'(BLK_BYTES) - {1'b0, cur_addr[BLK_W-1:0]};
     wire               is_last = (rem_len <= LEN_WIDTH'(to_blk));
     wire [BLK_W:0]     chunk   = is_last ? rem_len[BLK_W:0] : to_blk;
 
-    // Số beat = ceil((byte lệch đầu + chunk) / BUS_BYTES); luôn <= BLK_BYTES/BUS_BYTES
+    /* beats = ceil((leading offset + chunk) / BUS_BYTES); never more than BLK_BYTES/BUS_BYTES */
     wire [BLK_W+1:0]   span    = (BLK_W+2)'(cur_addr[OFF_W-1:0]) + (BLK_W+2)'(chunk) + (BLK_W+2)'(BUS_BYTES - 1);
     wire [BLK_W+1:0]   beats   = span >> OFF_W;
 
-    // ---------------- Bắt tay ----------------
-    wire load_ok  = !m_req_valid || m_req_ready;       // thanh ghi đầu ra trống hoặc sắp được lấy
-    wire emit     = gen_active && load_ok;              // nạp 1 burst con vào thanh ghi đầu ra
+    /* ---------------- handshakes ---------------- */
+    wire load_ok  = !m_req_valid || m_req_ready;       /* output register empty or being taken */
+    wire emit     = gen_active && load_ok;              /* load one sub-burst into the output register */
     wire s_hs     = s_req_valid && s_req_ready;
     wire zero_len = (s_req_len == '0);
 
     assign s_req_ready = !gen_active;
 
-    // ---------------- Điều khiển (có reset) ----------------
+    /* ---------------- control (with reset) ---------------- */
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             gen_active   <= 1'b0;
@@ -112,7 +116,7 @@ module page_splitter
         end
     end
 
-    // ---------------- Datapath (không reset) ----------------
+    /* ---------------- datapath (no reset) ---------------- */
     always_ff @(posedge clk) begin
         if (s_hs) begin
             cur_addr <= s_req_addr;

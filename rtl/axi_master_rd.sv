@@ -1,31 +1,40 @@
 `timescale 1ns / 1ps
 
-// =====================================================================
-// axi_master_rd: phát burst đọc AXI4 (AR/R) theo lệnh từ page_splitter.
-//  - Đặt trước chỗ trong bộ đệm dữ liệu (credit) cho cả burst rồi mới
-//    phát AR -> RREADY luôn = 1, kênh R không bao giờ bị giữ.
-//  - Tối đa MAX_OUTSTANDING burst đang chờ dữ liệu, 1 ID -> đúng thứ tự.
-//  - Mỗi beat ra kèm vị trí byte hợp lệ đầu (lo) và số byte hợp lệ (cnt)
-//    để axis_crop ghép byte chính xác; beat cuối của hàng có row_last.
-//  - RRESP lỗi: beat vẫn được chuyển tiếp, gắn cờ err.
-// =====================================================================
+/*
+ * =====================================================================
+ * axi_master_rd - AXI4 read master (AR / R) driven by page_splitter
+ * ---------------------------------------------------------------------
+ *   - Space for the whole burst is reserved in the data buffer (credit)
+ *     BEFORE AR is sent, so RREADY is always 1 and the R channel is never
+ *     stalled. Backpressure from U01 only stops new ARs.
+ *   - At most MAX_OUTSTANDING bursts wait for data; one ID, so R data
+ *     returns in order.
+ *   - Each beat sent on carries the position of its first valid byte
+ *     (lo) and the number of valid bytes (cnt), so axis_crop can join
+ *     bytes exactly; the last beat of a row is marked row_last.
+ *   - RRESP error: the beat is still forwarded, flagged with err.
+ *
+ * Buffer size: RBUF_DEPTH = MAX_OUTSTANDING x 16 beats = 64 (Little's
+ * law), so 4 full bursts can be in flight at the same time.
+ * =====================================================================
+ */
 module axi_master_rd
     import u02_pkg::*;
 #(
-    parameter int RBUF_DEPTH = 64          // beat
+    parameter int RBUF_DEPTH = 64          /* beats */
 )(
     input  logic        clk,
     input  logic        rst_n,
 
-    // Từ page_splitter
+    /* from page_splitter */
     input  logic        c_valid,
     output logic        c_ready,
     input  logic [31:0] c_addr,
     input  logic [11:0] c_len,
     input  logic [7:0]  c_arlen,
-    input  logic        c_row_last,         // burst con cuối của hàng
+    input  logic        c_row_last,         /* last sub-burst of the row */
 
-    // AXI4 AR
+    /* AXI4 AR channel */
     output logic [AXI_ID_WIDTH-1:0]   arid,
     output logic [AXI_ADDR_WIDTH-1:0] araddr,
     output logic [7:0]                arlen,
@@ -35,7 +44,7 @@ module axi_master_rd
     output logic [2:0]                arprot,
     output logic                      arvalid,
     input  logic                      arready,
-    // AXI4 R
+    /* AXI4 R channel */
     input  logic [AXI_ID_WIDTH-1:0]   rid,
     input  logic [AXI_DATA_WIDTH-1:0] rdata,
     input  logic [1:0]                rresp,
@@ -43,31 +52,32 @@ module axi_master_rd
     input  logic                      rvalid,
     output logic                      rready,
 
-    // Sang axis_crop (FWFT)
+    /* to axis_crop (FWFT) */
     output logic        d_valid,
     input  logic        d_ready,
     output logic [63:0] d_data,
-    output logic [2:0]  d_lo,
-    output logic [3:0]  d_cnt,
-    output logic        d_row_last,
-    output logic        d_err,
+    output logic [2:0]  d_lo,               /* first valid byte in the beat */
+    output logic [3:0]  d_cnt,              /* number of valid bytes (1..8) */
+    output logic        d_row_last,         /* last beat of the row */
+    output logic        d_err,              /* this beat had an RRESP error */
 
-    // Thống kê
+    /* statistics */
     input  logic        cnt_clear,
-    output logic [19:0] beat_cnt,
+    output logic [19:0] beat_cnt,           /* R beats of the current ROI (CPL_BYTES_DDR / 8) */
     output logic        bus_err_evt
 );
 
     localparam int CRW = $clog2(RBUF_DEPTH) + 1;
     localparam int OW  = $clog2(MAX_OUTSTANDING + 1);
 
+    /* fixed AR fields: one ID, 8-byte beats, INCR, normal bufferable */
     assign arid    = '0;
     assign arsize  = 3'($clog2(AXI_DATA_WIDTH / 8));
     assign arburst = 2'b01;
     assign arcache = 4'b0011;
     assign arprot  = 3'b000;
 
-    // ---------------- Meta mỗi burst: {lo, len, row_last} ----------------
+    /* ---------------- per-burst meta data: {lo, len, row_last} ---------------- */
     logic        mq_push, mq_pop, mq_full, mq_empty;
     logic [15:0] mq_din, mq_dout;
     sync_fifo #(.DW(16), .DEPTH(4)) u_meta (
@@ -75,8 +85,8 @@ module axi_master_rd
         .rd_en(mq_pop), .rd_data(mq_dout), .empty(mq_empty), .count()
     );
 
-    // ---------------- Bộ đệm dữ liệu ----------------
-    localparam int DDW = 64 + 3 + 4 + 1 + 1;
+    /* ---------------- R data buffer ---------------- */
+    localparam int DDW = 64 + 3 + 4 + 1 + 1;   /* data + lo + cnt + row_last + err */
     logic           df_push, df_full, df_empty;
     logic [DDW-1:0] df_din, df_dout;
     sync_fifo #(.DW(DDW), .DEPTH(RBUF_DEPTH)) u_data (
@@ -86,29 +96,31 @@ module axi_master_rd
     assign d_valid = !df_empty;
     assign {d_data, d_lo, d_cnt, d_row_last, d_err} = df_dout;
 
-    // ---------------- Credit & outstanding ----------------
-    logic [CRW-1:0] credit;        // số ô bộ đệm chưa bị đặt trước
-    logic [OW-1:0]  ost;
-    wire  [CRW-1:0] need    = CRW'(c_arlen) + 1'b1;
+    /* ---------------- credit and outstanding count ---------------- */
+    logic [CRW-1:0] credit;        /* buffer entries not yet reserved */
+    logic [OW-1:0]  ost;           /* bursts sent and not finished */
+    wire  [CRW-1:0] need    = CRW'(c_arlen) + 1'b1;   /* entries this burst needs */
     wire            ar_free = !arvalid || arready;
     wire            d_pop   = d_valid && d_ready;
 
+    /* accept a sub-burst (and send AR) only with room for every beat */
     assign c_ready = ar_free && (ost < OW'(MAX_OUTSTANDING)) && (credit >= need) && !mq_full;
     wire   c_hs    = c_valid && c_ready;
 
     assign mq_push = c_hs;
     assign mq_din  = {c_addr[2:0], c_len, c_row_last};
 
-    // ---------------- Kênh R ----------------
-    assign rready = 1'b1;                 // chỗ đã được đặt trước
+    /* ---------------- R channel ---------------- */
+    assign rready = 1'b1;                 /* space was reserved before AR */
     wire   r_hs   = rvalid && rready;
 
-    logic        r_first;
-    logic [11:0] r_rem;
+    logic        r_first;                 /* next R beat is the first of its burst */
+    logic [11:0] r_rem;                   /* bytes of the burst still to come */
     wire  [2:0]  m_lo      = mq_dout[15:13];
     wire  [11:0] m_len     = mq_dout[12:1];
     wire         m_rowlast = mq_dout[0];
 
+    /* valid bytes of this beat: from lo (first beat only) up to the end of the request */
     wire  [2:0]  b_lo   = r_first ? m_lo : 3'd0;
     wire  [11:0] b_rem  = r_first ? m_len : r_rem;
     wire  [3:0]  b_room = 4'd8 - {1'b0, b_lo};
@@ -130,7 +142,7 @@ module axi_master_rd
             beat_cnt    <= '0;
             bus_err_evt <= 1'b0;
         end else begin
-            // AR
+            /* AR: hold arvalid until arready */
             if (c_hs) begin
                 arvalid <= 1'b1;
                 araddr  <= c_addr;
@@ -139,10 +151,11 @@ module axi_master_rd
                 arvalid <= 1'b0;
             end
 
+            /* reserve on AR, give back one entry per beat axis_crop takes */
             credit <= credit - (c_hs ? need : '0) + CRW'(d_pop);
             ost    <= ost + OW'(c_hs) - OW'(r_hs && rlast);
 
-            // R
+            /* R */
             if (r_hs) begin
                 r_first <= rlast;
                 r_rem   <= b_rem - 12'(b_cnt);
@@ -155,7 +168,7 @@ module axi_master_rd
         end
     end
 
-    // rid không dùng (1 ID); df_full không bao giờ bật nhờ credit
+    /* rid is unused (one ID); df_full never rises thanks to the credit */
     wire unused = ^rid ^ df_full ^ mq_empty;
 
 endmodule

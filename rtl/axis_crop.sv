@@ -1,47 +1,51 @@
 `timescale 1ns / 1ps
 
-// =====================================================================
-// axis_crop: ghép luồng ROI ra AXI4-Stream cho U01.
-//
-// Đầu vào (FWFT):
-//   ri_* : 1 row_info cho mỗi hàng ngõ ra (row_cmd_gen, qua FIFO)
-//          lead_pad + n_valid + trail_pad = W; hdr ở hàng first.
-//   d_*  : beat 64 bit từ axi_master_rd. Byte hợp lệ: d_cnt byte bắt đầu
-//          từ byte d_lo. Mỗi hàng có n_valid > 0 nhận đúng đoạn byte
-//          ((n_valid-1)*dec + 1)*3 (beat cuối mang d_row_last); hàng có
-//          n_valid = 0 không có beat nào.
-//
-// Đầu ra AXI4-Stream (64 bit):
-//   beat 0          : header (u02_header_t), tuser = 1, tkeep = FF
-//   beat 1 .. N     : payload W*H*3 byte RGB888, các hàng nối liền nhau,
-//                     byte thấp trước; chỉ beat cuối có thể thiếu byte
-//                     (tkeep = 2^k - 1) và mang tlast.
-//
-// Cấu trúc:
-//   Tầng 1 (nguồn byte theo hàng): HDR -> LEAD (pad) -> DATA -> TRAIL (pad)
-//     Mỗi chu kỳ sinh 1 "chunk" <= 8 byte.
-//     DATA: lấy byte hợp lệ của beat, giữ 3 byte đầu của mỗi nhóm 3*dec
-//     byte (decimation theo cột), nén lại liền nhau.
-//   Tầng 2 (packer): bộ đệm 16 byte, xuất beat 8 byte; beat cuối của ROI
-//     xuất khi đủ số byte còn lại. Qua skid_buffer trước khi ra cổng.
-//
-// roi_done: xung khi beat tlast được U01 nhận (handshake tại cổng ra).
-// roi_err : cùng chu kỳ roi_done, = 1 nếu có beat nào của ROI mang d_err.
-// Thông lượng: <= 8 byte / chu kỳ ở cả hai tầng; 1 chu kỳ trống / hàng.
-// =====================================================================
+/*
+ * =====================================================================
+ * axis_crop - builds the ROI packet on AXI4-Stream for U01
+ * ---------------------------------------------------------------------
+ * Inputs (FWFT):
+ *   ri_* : one row_info per output row (from row_cmd_gen, through a FIFO)
+ *          lead_pad + n_valid + trail_pad = W; hdr is valid on the first row.
+ *   d_*  : 64-bit beats from axi_master_rd. Valid bytes: d_cnt bytes
+ *          starting at byte d_lo. A row with n_valid > 0 receives exactly
+ *          ((n_valid-1)*dec + 1)*3 bytes (its last beat has d_row_last);
+ *          a row with n_valid = 0 receives no beat at all.
+ *
+ * AXI4-Stream output (64 bits):
+ *   beat 0       : header (u02_header_t), tuser = 1, tkeep = FF
+ *   beat 1 .. N  : W*H*3 payload bytes of RGB888, rows back to back,
+ *                  lowest byte first; only the last beat may be partial
+ *                  (tkeep = 2^k - 1), and it carries tlast.
+ *
+ * Structure:
+ *   Stage 1 (byte source per row): HDR -> LEAD (pad) -> DATA -> TRAIL (pad)
+ *     Produces one "chunk" of <= 8 bytes per cycle.
+ *     DATA: take the valid bytes of the beat, keep the first 3 bytes of
+ *     every group of 3*dec bytes (column decimation) and compress them
+ *     together.
+ *   Stage 2 (packer): 16-byte buffer that sends out 8-byte beats; the
+ *     ROI's last beat leaves once the remaining byte count is reached.
+ *     The output goes through skid_buffer before the port.
+ *
+ * roi_done: pulse when U01 accepts the tlast beat (handshake at the port).
+ * roi_err : in the same cycle as roi_done, 1 if any beat of the ROI had d_err.
+ * Throughput: up to 8 bytes per cycle in both stages; 1 idle cycle per row.
+ * =====================================================================
+ */
 module axis_crop
     import u02_pkg::*;
 (
     input  logic                       clk,
     input  logic                       rst_n,
-    input  logic [7:0]                 cfg_pad_val,
+    input  logic [7:0]                 cfg_pad_val,      /* PAD_VAL register */
 
-    // row_info (FWFT)
+    /* row_info (FWFT) */
     input  logic                       ri_valid,
     output logic                       ri_ready,
     input  u02_row_info_t              ri,
 
-    // Dữ liệu từ axi_master_rd (FWFT)
+    /* data from axi_master_rd (FWFT) */
     input  logic                       d_valid,
     output logic                       d_ready,
     input  logic [63:0]                d_data,
@@ -50,7 +54,7 @@ module axis_crop
     input  logic                       d_row_last,
     input  logic                       d_err,
 
-    // AXI4-Stream sang U01
+    /* AXI4-Stream to U01 */
     output logic                       m_axis_tvalid,
     input  logic                       m_axis_tready,
     output logic [AXIS_DATA_WIDTH-1:0] m_axis_tdata,
@@ -62,22 +66,22 @@ module axis_crop
     output logic                       roi_err
 );
 
-    // =================================================================
-    // Tầng 1: nguồn byte
-    // =================================================================
+    /* =================================================================
+     * Stage 1: byte source
+     * ================================================================= */
     typedef enum logic [2:0] { S_START, S_HDR, S_LEAD, S_DATA, S_TRAIL } st_t;
     st_t st;
 
-    logic [8:0] pad_rem;          // byte pad còn lại của đoạn hiện tại (<= 384)
-    logic [3:0] ph;               // pha byte trong nhóm 3*dec (0..11)
-    logic       err_q;            // ROI hiện tại có beat lỗi
+    logic [8:0] pad_rem;          /* pad bytes left in the current section (<= 384) */
+    logic [3:0] ph;               /* byte phase inside a group of 3*dec bytes (0..11) */
+    logic       err_q;            /* the current ROI had a beat with an error */
 
     wire  [8:0] lead_b  = 9'(ri.lead_pad)  * 9'd3;
     wire  [8:0] trail_b = 9'(ri.trail_pad) * 9'd3;
     wire  [3:0] grp_m1  = (ri.dec_log2 == 2'd0) ? 4'd2 :
-                          (ri.dec_log2 == 2'd1) ? 4'd5 : 4'd11;      // 3*dec - 1
+                          (ri.dec_log2 == 2'd1) ? 4'd5 : 4'd11;      /* 3*dec - 1 */
 
-    // ---- Nén byte của beat DATA ----
+    /* ---- compress the bytes of a DATA beat (decimation) ---- */
     logic [63:0] src;
     logic [63:0] cmp_data;
     logic [3:0]  cmp_cnt;
@@ -85,13 +89,13 @@ module axis_crop
     always_comb begin
         logic [3:0] p;
         logic [3:0] k;
-        src      = d_data >> {d_lo, 3'b000};
+        src      = d_data >> {d_lo, 3'b000};     /* first valid byte moved to byte 0 */
         cmp_data = '0;
         p        = ph;
         k        = '0;
         for (int j = 0; j < 8; j++) begin
             if (4'(j) < d_cnt) begin
-                if (p < 4'd3) begin
+                if (p < 4'd3) begin               /* keep the 3 bytes of a sampled pixel */
                     cmp_data[k*8 +: 8] = src[j*8 +: 8];
                     k = k + 1'b1;
                 end
@@ -102,13 +106,13 @@ module axis_crop
         ph_next = p;
     end
 
-    // ---- Chunk sang packer ----
+    /* ---- chunk to the packer ---- */
     logic        ck_valid, ck_ready;
     logic [63:0] ck_data;
     logic [3:0]  ck_cnt;
     wire  [3:0]  pad_cnt = (pad_rem >= 9'd8) ? 4'd8 : 4'(pad_rem);
 
-    // chỉ giữ ck_cnt byte thấp (byte cao của chunk pad không được lọt vào packer)
+    /* keep only the low ck_cnt bytes (the upper bytes of a pad chunk must not reach the packer) */
     logic [63:0] ck_mask;
     always_comb for (int j = 0; j < 8; j++) ck_mask[j*8 +: 8] = (4'(j) < ck_cnt) ? 8'hFF : 8'h00;
     wire  [63:0] ck_data_m = ck_data & ck_mask;
@@ -132,7 +136,7 @@ module axis_crop
     assign d_ready = (st == S_DATA) && (cmp_cnt == '0 || ck_ready);
     wire d_hs      = d_valid && d_ready;
 
-    // header: tầng 2 phát trực tiếp khi packer rỗng
+    /* header: stage 2 sends it directly when the packer is empty */
     logic hdr_hs;
     assign ri_ready = (st == S_TRAIL) && (pad_rem == '0);
 
@@ -165,7 +169,7 @@ module axis_crop
                     if (d_row_last) begin st <= S_TRAIL; pad_rem <= trail_b; end
                 end
                 S_TRAIL: begin
-                    if (pad_rem == '0)      st <= S_START;      // ri_ready = 1 chu kỳ này
+                    if (pad_rem == '0)      st <= S_START;      /* ri_ready = 1 in this cycle */
                     else if (ck_hs)         pad_rem <= pad_rem - 9'(ck_cnt);
                 end
                 default: st <= S_START;
@@ -173,12 +177,12 @@ module axis_crop
         end
     end
 
-    // =================================================================
-    // Tầng 2: packer
-    // =================================================================
+    /* =================================================================
+     * Stage 2: packer
+     * ================================================================= */
     logic [127:0] ob;
-    logic [4:0]   oc;             // byte trong ob (0..16)
-    logic [15:0]  rem;            // byte payload ROI chưa xuất (<= 49152)
+    logic [4:0]   oc;             /* bytes in ob (0..16) */
+    logic [15:0]  rem;            /* ROI payload bytes not sent yet (<= 49152) */
 
     logic        p_valid, p_ready, p_last, p_user;
     logic [63:0] p_data;
@@ -186,7 +190,7 @@ module axis_crop
 
     wire  [15:0] roi_bytes = 16'(ri.hdr.w) * 16'(ri.hdr.h) * 16'd3;
     wire         hdr_req   = (st == S_HDR) && (oc == '0) && (rem == '0);
-    wire         fin_beat  = (rem != '0) && (rem <= 16'd8) && (5'(rem) <= oc);
+    wire         fin_beat  = (rem != '0) && (rem <= 16'd8) && (5'(rem) <= oc);   /* last, possibly partial beat */
     wire         full_beat = (rem > 16'd8) && (oc >= 5'd8);
 
     always_comb begin
@@ -213,7 +217,7 @@ module axis_crop
     wire        pay_pop  = p_hs && !hdr_req;
     wire  [4:0] pop_n    = pay_pop ? (fin_beat ? 5'(rem) : 5'd8) : 5'd0;
     wire  [4:0] oc_after = oc - pop_n;
-    assign      ck_ready = (oc_after <= 5'd8);
+    assign      ck_ready = (oc_after <= 5'd8);       /* room for one more chunk of up to 8 bytes */
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -222,8 +226,8 @@ module axis_crop
             rem <= '0;
         end else begin
             logic [127:0] b;
-            b = ob >> {pop_n, 3'b000};
-            if (ck_hs) b = b | ({64'd0, ck_data_m} << {oc_after, 3'b000});
+            b = ob >> {pop_n, 3'b000};                                        /* remove the bytes sent */
+            if (ck_hs) b = b | ({64'd0, ck_data_m} << {oc_after, 3'b000});   /* append the new chunk */
             ob <= b;
             oc <= oc_after + (ck_hs ? 5'(ck_cnt) : 5'd0);
             if (hdr_hs)       rem <= roi_bytes;
@@ -239,9 +243,9 @@ module axis_crop
         .m_axis_tkeep(m_axis_tkeep), .m_axis_tlast(m_axis_tlast), .m_axis_tuser(m_axis_tuser)
     );
 
-    // =================================================================
-    // Kết thúc ROI
-    // =================================================================
+    /* =================================================================
+     * End of ROI
+     * ================================================================= */
     wire out_last = m_axis_tvalid && m_axis_tready && m_axis_tlast;
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -260,9 +264,9 @@ module axis_crop
     // synopsys translate_off
     always @(posedge clk) if (rst_n) begin
         if (st == S_DATA && d_valid && d_hs && ri.n_valid == 8'd0)
-            $error("axis_crop: nhan beat du lieu cho hang khong co pixel hop le");
+            $error("axis_crop: data beat received for a row with no valid pixel");
         if (ck_hs && (5'(oc_after) + 5'(ck_cnt) > 5'd16))
-            $error("axis_crop: tran bo dem packer");
+            $error("axis_crop: packer buffer overflow");
     end
     // synopsys translate_on
 

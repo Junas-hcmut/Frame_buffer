@@ -1,31 +1,38 @@
 `timescale 1ns / 1ps
 
-// =====================================================================
-// u02_top: Frame buffer + 2D DMA cho CCTV (ISP -> DDR -> ROI -> U01)
-//
-//  Nhánh ghi : ISP --(clk_isp)--> isp_ingress --(CDC)--> axi_master_wr --> AXI AW/W/B
-//                                     |                        |
-//                                     +--- frame_buf_mgr <-----+ (commit / abort)
-//  Nhánh đọc : regfile -> roi_desc_queue -> u02_scheduler -> row_cmd_gen
-//              row_cmd_gen -> page_splitter -> axi_master_rd --> AXI AR/R
-//              row_cmd_gen -> row_info FIFO --+
-//              axi_master_rd ------------------+-> axis_crop -> AXIS -> U01
-//              axis_crop (roi_done) -> u02_scheduler -> hàng completion (sync_fifo) -> regfile
-//
-//  Một cổng AXI4 master (ghi và đọc độc lập theo kênh), 1 ID.
-//  Mọi khối chạy trên clk (clk_sys) trừ phần đầu của isp_ingress.
-//
-//  Bản thu gọn ĐA2 (25/11/2026): 2 frame buffer ping-pong, không timestamp /
-//  deadline, hàng completion là FIFO thường (chỉ ROI đã dispatch).
-// =====================================================================
+/*
+ * =====================================================================
+ * u02_top - frame buffer + 2D DMA for CCTV (ISP -> DDR -> ROI -> U01)
+ * ---------------------------------------------------------------------
+ *  Write path: ISP --(clk_isp)--> isp_ingress --(CDC)--> axi_master_wr --> AXI AW/W/B
+ *                                     |                        |
+ *                                     +--- frame_buf_mgr <-----+ (commit / abort)
+ *  Read path : regfile -> roi_desc_queue -> u02_scheduler -> row_cmd_gen
+ *              row_cmd_gen -> page_splitter -> axi_master_rd --> AXI AR/R
+ *              row_cmd_gen -> row_info FIFO --+
+ *              axi_master_rd ------------------+-> axis_crop -> AXIS -> U01
+ *              axis_crop (roi_done) -> u02_scheduler -> completion FIFO (sync_fifo) -> regfile
+ *
+ *  One AXI4 master port (write and read channels are independent), one ID.
+ *  Every block runs on clk (clk_sys) except the input side of isp_ingress.
+ *
+ *  Reset: the clk_isp domain gets its own rst_sync. The clk_sys domain
+ *  uses rst_n directly, so rst_n must be released synchronously to clk
+ *  by the system (open item A6: add a rst_sync here as well).
+ *
+ *  DA2 trimmed design (25/11/2026): 2 ping-pong frame buffers, no
+ *  timestamp / deadline, the completion queue is a plain FIFO (only
+ *  dispatched ROIs).
+ * =====================================================================
+ */
 module u02_top
     import u02_pkg::*;
 (
-    input  logic                          clk,          // clk_sys 150 MHz
+    input  logic                          clk,          /* clk_sys 150 MHz */
     input  logic                          rst_n,
-    input  logic                          clk_isp,      // ~25,175 MHz
+    input  logic                          clk_isp,      /* about 25.175 MHz */
 
-    // ---------------- APB slave ----------------
+    /* ---------------- APB slave ---------------- */
     input  logic [11:0]                   paddr,
     input  logic                          psel,
     input  logic                          penable,
@@ -36,13 +43,13 @@ module u02_top
     output logic                          pslverr,
     output logic                          irq,
 
-    // ---------------- ISP (miền clk_isp) ----------------
+    /* ---------------- ISP (clk_isp domain) ---------------- */
     input  logic                          isp_valid,
     input  logic [23:0]                   isp_data,
     input  logic                          isp_sof,
     input  logic                          isp_eol,
 
-    // ---------------- AXI4 master tới DDR controller ----------------
+    /* ---------------- AXI4 master to the DDR controller ---------------- */
     output logic [AXI_ID_WIDTH-1:0]       m_axi_awid,
     output logic [AXI_ADDR_WIDTH-1:0]     m_axi_awaddr,
     output logic [7:0]                    m_axi_awlen,
@@ -77,7 +84,7 @@ module u02_top
     input  logic                          m_axi_rvalid,
     output logic                          m_axi_rready,
 
-    // ---------------- AXI4-Stream sang U01 ----------------
+    /* ---------------- AXI4-Stream to U01 ---------------- */
     output logic                          m_axis_tvalid,
     input  logic                          m_axis_tready,
     output logic [AXIS_DATA_WIDTH-1:0]    m_axis_tdata,
@@ -87,35 +94,35 @@ module u02_top
     input  logic                          u01_ibuf_release
 );
 
-    // =================================================================
-    // Reset miền ISP
-    // =================================================================
+    /* =================================================================
+     * Reset of the ISP domain (async assert, sync release on clk_isp)
+     * ================================================================= */
     logic rst_isp_n;
     rst_sync u_rst_isp (.clk(clk_isp), .arst_n(rst_n), .rst_n(rst_isp_n));
 
-    // =================================================================
-    // Tín hiệu nội bộ
-    // =================================================================
-    // regfile
+    /* =================================================================
+     * Internal signals
+     * ================================================================= */
+    /* regfile */
     logic                               cfg_enable, cfg_cap_enable;
     logic [7:0]                         cfg_pad_val;
     logic [3:0]                         cfg_ibuf_n;
     logic                               rf_q_push;
     u02_roi_desc_t                      rf_q_desc;
 
-    // roi_desc_queue
+    /* roi_desc_queue */
     logic                               q_push_ok, q_overflow, q_valid, q_empty, q_full, q_afull, q_pop;
     u02_roi_desc_t                      q_head;
     logic [$clog2(ROI_QUEUE_DEPTH):0]   q_count;
 
-    // hàng completion
+    /* completion FIFO */
     logic                               sch_cpl_push, cpl_pop, cpl_valid, cpl_empty, cpl_full;
     u02_roi_cpl_t                       sch_cpl, cpl_head;
     logic [$clog2(ROI_QUEUE_DEPTH):0]   cpl_count;
     logic                               sch_stale;
     logic [7:0]                         sch_stale_roi, sch_stale_fid;
 
-    // frame_buf_mgr
+    /* frame_buf_mgr */
     logic                               fb_alloc_req, fb_alloc_ok;
     fb_idx_t                            fb_alloc_idx;
     logic [7:0]                         fb_alloc_fid;
@@ -126,7 +133,7 @@ module u02_top
     fb_idx_t                            fb_lookup_idx, fb_rel_idx;
     logic [15:0]                        fb_cnt_committed, fb_cnt_aborted, fb_cnt_recycled, fb_cnt_denied;
 
-    // scheduler
+    /* scheduler */
     logic                               sch_busy, sch_done;
     logic                               rg_start;
     u02_roi_desc_t                      rg_desc;
@@ -134,7 +141,7 @@ module u02_top
     logic                               rd_cnt_clear;
     logic [19:0]                        rd_beat_cnt;
 
-    // row_cmd_gen
+    /* row_cmd_gen */
     logic                               rg_busy;
     logic                               rc_valid, rc_ready, rc_eol, rc_eof;
     logic [31:0]                        rc_addr;
@@ -143,37 +150,37 @@ module u02_top
     logic                               rg_ri_valid, rg_ri_ready;
     u02_row_info_t                      rg_ri;
 
-    // row_info FIFO
+    /* row_info FIFO */
     logic                               rif_empty, rif_full;
     logic                               ri_valid, ri_ready;
     u02_row_info_t                      ri_head;
 
-    // page_splitter
+    /* page_splitter */
     logic                               ps_valid, ps_ready;
     logic [31:0]                        ps_addr;
     logic [11:0]                        ps_len;
     logic [7:0]                         ps_arlen, ps_roi_id, ps_frame_id;
     logic                               ps_eol, ps_eof, ps_first, ps_last, ps_split, ps_err_zero;
 
-    // axi_master_rd -> axis_crop
+    /* axi_master_rd -> axis_crop */
     logic                               d_valid, d_ready, d_row_last, d_err;
     logic [63:0]                        d_data;
     logic [2:0]                         d_lo;
     logic [3:0]                         d_cnt;
     logic                               rd_bus_err;
 
-    // axis_crop
+    /* axis_crop */
     logic                               roi_done, roi_err;
 
-    // ingress -> axi_master_wr
+    /* isp_ingress -> axi_master_wr */
     logic                               wd_valid, wd_ready, wc_valid, wc_ready;
     logic [63:0]                        wd_data;
     u02_wr_cmd_t                        wc_cmd;
     logic                               wr_bus_err, isp_ovf_evt, frame_err_evt;
 
-    // =================================================================
-    // Điều khiển
-    // =================================================================
+    /* =================================================================
+     * Control: registers, ROI queue, completion FIFO, frame buffers, scheduler
+     * ================================================================= */
     regfile u_regfile (
         .clk(clk), .rst_n(rst_n),
         .paddr(paddr), .psel(psel), .penable(penable), .pwrite(pwrite), .pwdata(pwdata),
@@ -199,7 +206,8 @@ module u02_top
         .empty(q_empty), .full(q_full), .almost_full(q_afull), .count(q_count)
     );
 
-    // Hàng completion: FIFO thường, chỉ scheduler ghi (1 entry mỗi ROI đã dispatch)
+    /* Completion FIFO: a plain FIFO written only by the scheduler
+     * (one entry per dispatched ROI); software pops it through CPL_POP. */
     sync_fifo #(.DW($bits(u02_roi_cpl_t)), .DEPTH(ROI_QUEUE_DEPTH)) u_cpl_q (
         .clk(clk), .rst_n(rst_n),
         .wr_en(sch_cpl_push), .wr_data(sch_cpl), .full(cpl_full),
@@ -233,9 +241,9 @@ module u02_top
         .busy(sch_busy), .done_evt(sch_done)
     );
 
-    // =================================================================
-    // Nhánh đọc
-    // =================================================================
+    /* =================================================================
+     * Read path
+     * ================================================================= */
     row_cmd_gen u_rowgen (
         .clk(clk), .rst_n(rst_n),
         .start(rg_start), .desc(rg_desc), .base(rg_base), .busy(rg_busy),
@@ -244,6 +252,7 @@ module u02_top
         .ri_valid(rg_ri_valid), .ri_ready(rg_ri_ready), .ri(rg_ri)
     );
 
+    /* row_info FIFO: lets row_cmd_gen run a few rows ahead of axis_crop */
     sync_fifo #(.DW($bits(u02_row_info_t)), .DEPTH(8)) u_rowinfo_fifo (
         .clk(clk), .rst_n(rst_n),
         .wr_en(rg_ri_valid), .wr_data(rg_ri), .full(rif_full),
@@ -286,9 +295,9 @@ module u02_top
         .roi_done(roi_done), .roi_err(roi_err)
     );
 
-    // =================================================================
-    // Nhánh ghi
-    // =================================================================
+    /* =================================================================
+     * Write path
+     * ================================================================= */
     isp_ingress u_ingress (
         .clk_isp(clk_isp), .rst_isp_n(rst_isp_n),
         .isp_valid(isp_valid), .isp_data(isp_data), .isp_sof(isp_sof), .isp_eol(isp_eol),
@@ -313,7 +322,7 @@ module u02_top
         .abort_evt(fb_abort), .abort_idx(fb_abort_idx), .bus_err_evt(wr_bus_err)
     );
 
-    // Tín hiệu chỉ để quan sát / dành cho mở rộng
+    /* signals kept only for observation or future extensions */
     wire unused = ^{q_push_ok, q_afull, fb_alloc_fid, rg_busy, ps_roi_id, ps_frame_id,
                     ps_eol, ps_eof, ps_first, ps_split, ps_err_zero};
 
