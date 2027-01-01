@@ -1,17 +1,11 @@
 `timescale 1ns/1ps
-// tb_lat: đo độ trễ U02 trong điều kiện lý tưởng, xác định
-//  - DDR: ARREADY = AWREADY = WREADY = 1, R về sau đúng RLAT chu kỳ, 1 beat/chu kỳ; B sau BLAT chu kỳ
-//  - U01: TREADY = 1, ibuf_release ngay sau TLAST
-//  - ISP: 1 khung VGA (để có khung commit), rồi các ROI có hướng, mỗi lần 1 ROI
-//  Tham số: +RLAT=n (trễ đọc DDR, mặc định 30)  +BLAT=n (trễ B, mặc định 20)
-//           +FASTISP : clk_isp 75 MHz, không có vùng xóa -> mô phỏng nhanh ~4 lần
-//                      (chỉ dùng khi quan tâm nhánh đọc; số đo nhánh ghi khi đó không phải VGA)
-//  ModelSim/Questa: do run_lat.do     Verilator: xem run_lat_verilator.sh
+
+// tb_lat - latency of the write and read paths with an ideal DDR (+RLAT, +BLAT, +FASTISP)
 module tb_lat;
     import u02_pkg::*;
     logic clk = 0, clk_isp = 0, rst_n = 0;
     always #3.333 clk = ~clk;
-    real isp_half = 19.861;                 // 25,175 MHz
+    real isp_half = 19.861;                 // 25.175 MHz
     bit  FASTISP = 0;
     always #(isp_half) clk_isp = ~clk_isp;
     int RLAT = 30, BLAT = 20;
@@ -41,7 +35,7 @@ module tb_lat;
 
     int cyc = 0; always @(posedge clk) cyc <= cyc + 1;
 
-    // ---------------- DDR ----------------
+    // DDR
     int b_due[$], wb = 0, aw_cnt = 0, b_cnt = 0;
     always @(posedge clk) if (!rst_n) begin bvalid <= 0; bresp <= 0; bid <= 0; end else begin
         if (awvalid && awready) aw_cnt++;
@@ -61,13 +55,13 @@ module tb_lat;
         end else rvalid <= 0;
     end
 
-    // ---------------- U01 ----------------
+    // U01
     always @(posedge clk) begin
         ibuf_release <= 0;
         if (tvalid && tready && tlast) ibuf_release <= 1;
     end
 
-    // ---------------- ISP ----------------
+    // ISP
     int sof_cyc = -1, lastpix_cyc = -1, commit_cyc = -1;
     int first_aw_cyc = -1, first_b_cyc = -1, burst0_last_pix_cyc = -1;
     task automatic isp_frame_send();
@@ -76,7 +70,7 @@ module tb_lat;
                 @(negedge clk_isp);
                 isp_valid = 1; isp_data = 24'(x + y); isp_sof = (x == 0 && y == 0); isp_eol = (x == 639);
                 if (x == 0 && y == 0) sof_cyc = cyc;
-                if (x == 42 && y == 0) burst0_last_pix_cyc = cyc;   // pixel 42 chứa byte 127 (byte 126..128)
+                if (x == 42 && y == 0) burst0_last_pix_cyc = cyc;
                 if (x == 639 && y == 479) lastpix_cyc = cyc;
             end
             @(negedge clk_isp); isp_valid = 0; isp_sof = 0; isp_eol = 0;
@@ -90,7 +84,7 @@ module tb_lat;
         if (dut.u_fbm.commit_evt && commit_cyc < 0) commit_cyc = cyc;
     end
 
-    // ---------------- APB ----------------
+    // APB
     int push_cyc;
     task automatic apb_wr(input logic [11:0] a, input logic [31:0] d);
         @(negedge clk); paddr = a; pwdata = d; pwrite = 1; psel = 1; penable = 0;
@@ -105,7 +99,6 @@ module tb_lat;
         @(negedge clk); psel = 0; penable = 0;
     endtask
 
-    // ---------------- Đo 1 ROI ----------------
     int c_disp, c_end, c_ar, c_r, c_hdr, c_pay, n_beats_axis, n_ar, n_r;
     int p_cyc, p_rv, p_dstall, p_dempty, p_credit, p_ost, p_cvalid0, p_crop_add, p_crop_noadd_bytes;
     bit armed = 0;
@@ -120,7 +113,7 @@ module tb_lat;
             if (dut.u_rd.c_valid && !dut.u_rd.c_ready && dut.u_rd.credit < dut.u_rd.need) p_credit++;
             if (dut.u_rd.c_valid && !dut.u_rd.c_ready && dut.u_rd.ost == 4) p_ost++;
             if (!dut.u_rd.c_valid) p_cvalid0++;
-            if (dut.u_crop.ck_hs) p_crop_add += dut.u_crop.ck_cnt;   // byte axis_crop nhận vào packer
+            if (dut.u_crop.ck_hs) p_crop_add += dut.u_crop.ck_cnt;
         end
         if (arvalid && arready) begin n_ar++; if (c_ar < 0) c_ar = cyc; end
         if (rvalid && rready) begin n_r++; if (c_r < 0) c_r = cyc; end
@@ -144,7 +137,7 @@ module tb_lat;
         apb_rd(12'h05C, bd); apb_rd(12'h060, bs);
         apb_wr(12'h064, 1);
         armed = 0;
-        $display("%s | st=%0d push->disp=%0d disp->AR=%0d AR->R=%0d disp->hdr=%0d disp->pay1=%0d (-1 = không có) | disp->cpl=%0d (%.2f us) | AR=%0d Rbeats=%0d AXISbeats=%0d W*H=%0d bytes_ddr=%0d",
+        $display("%s | st=%0d push->disp=%0d disp->AR=%0d AR->R=%0d disp->hdr=%0d disp->pay1=%0d (-1 = none) | disp->cpl=%0d (%.2f us) | AR=%0d Rbeats=%0d AXISbeats=%0d W*H=%0d bytes_ddr=%0d",
                  name, id[17:16], c_disp - push_cyc, (c_ar < 0) ? -1 : c_ar - c_disp, (c_ar < 0) ? -1 : c_r - c_ar, c_hdr - c_disp, c_pay - c_disp,
                  c_end - c_disp, (c_end - c_disp) * 6.6667 / 1000.0, n_ar, n_r, n_beats_axis, w * h, bd);
         $display("      prof: busy=%0d rvalid=%0d crop_full(d_valid&!d_ready)=%0d rd_buf_empty=%0d AR_wait_credit=%0d AR_wait_ost=%0d no_cmd_from_splitter=%0d crop_bytes=%0d",
@@ -162,22 +155,22 @@ module tb_lat;
         apb_wr(12'h014, 4); apb_wr(12'h000, 3);
         isp_frame_send();
         repeat (2000) @(negedge clk);
-        if (FASTISP) $display("=== NHÁNH GHI (RLAT=%0d, BLAT=%0d, FASTISP: thời gian khung KHÔNG phải VGA) ===", RLAT, BLAT);
-        else         $display("=== NHÁNH GHI (RLAT=%0d, BLAT=%0d) ===", RLAT, BLAT);
-        $display("SOF -> pixel cuối khung     : %0d chu kỳ clk_sys = %.3f ms", lastpix_cyc - sof_cyc, (lastpix_cyc - sof_cyc) * 6.666 / 1e6);
-        $display("pixel cuối -> commit_evt    : %0d chu kỳ", commit_cyc - lastpix_cyc);
+        if (FASTISP) $display("=== WRITE PATH (RLAT=%0d, BLAT=%0d, FASTISP: not VGA frame timing) ===", RLAT, BLAT);
+        else         $display("=== WRITE PATH (RLAT=%0d, BLAT=%0d) ===", RLAT, BLAT);
+        $display("SOF -> last pixel           : %0d clk_sys cycles = %.3f ms", lastpix_cyc - sof_cyc, (lastpix_cyc - sof_cyc) * 6.666 / 1e6);
+        $display("last pixel -> commit_evt    : %0d cycles", commit_cyc - lastpix_cyc);
         $display("SOF -> commit               : %.4f ms", (commit_cyc - sof_cyc) * 6.666 / 1e6);
-        $display("pixel 42 (byte 127) -> AW đầu: %0d chu kỳ ; AW đầu -> B đầu: %0d chu kỳ", first_aw_cyc - burst0_last_pix_cyc, first_b_cyc - first_aw_cyc);
+        $display("pixel 42 (byte 127) -> first AW: %0d cycles ; first AW -> first B: %0d cycles", first_aw_cyc - burst0_last_pix_cyc, first_b_cyc - first_aw_cyc);
         apb_rd(12'h070, st); fid = int'(st[7:0]);
-        $display("=== NHÁNH ĐỌC ===");
-        run_roi(100, 100, 128, 128, 0, fid, "128x128 dec1 trong");
+        $display("=== READ PATH ===");
+        run_roi(100, 100, 128, 128, 0, fid, "128x128 dec1");
         run_roi(96, 96, 128, 128, 0, fid, "128x128 dec1 x%8=0");
         run_roi(100, 100, 128, 128, 1, fid, "128x128 dec2");
         run_roi(50, 10, 128, 112, 2, fid, "128x112 dec4");
         run_roi(100, 100, 64, 64, 0, fid, "64x64 dec1");
         run_roi(100, 100, 16, 16, 0, fid, "16x16 dec1");
         run_roi(-5, 100, 16, 16, 1, fid, "16x16 dec2 x=-5");
-        run_roi(-200, 100, 16, 16, 0, fid, "16x16 toàn pad");
+        run_roi(-200, 100, 16, 16, 0, fid, "16x16 all padding");
         $finish;
     end
 endmodule

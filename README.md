@@ -1,96 +1,63 @@
-# U02 – Frame buffer + 2D DMA (ISP → DDR → U01)
+# U02: Frame Buffer and 2D DMA (Camera to NPU)
 
-Khối U02 trong pipeline camera → NPU: nhận khung VGA 640×480 RGB888 từ ISP,
-ghi vào 2 frame buffer (ping-pong) trong DDR qua AXI4, rồi cắt các ROI (16..128 px,
-decimation 1/2/4, cho phép tràn biên với padding) và phát sang U01 qua AXI4-Stream.
-Phần mềm điều khiển qua APB (hàng đợi ROI descriptor và hàng completion).
+SystemVerilog IP that stores 640×480 RGB888 camera frames in DDR over AXI4, then crops regions of
+interest (ROIs) and streams them to an NPU. 150 MHz on GPDK045 (slow corner, pre-layout).
+Design Project 2 at HCMC University of Technology (HCMUT), team of 2.
 
-## Cấu trúc thư mục
+![Input frame and the ROIs received by the NPU model](docs/img/demo.png)
 
-```
-rtl/                  16 file tổng hợp được, top = u02_top (thứ tự biên dịch: sim/rtl.f)
-  u02_pkg.sv          tham số, struct (descriptor, completion, header, row_info, wr_cmd)
-  u02_top.sv          top
-  regfile.sv          thanh ghi APB – docs/u02_registers.md
-  u02_scheduler.sv    phục vụ ROI theo FIFO, bỏ ROI STALE, credit bộ đệm U01
-  roi_desc_queue.sv   hàng đợi ROI descriptor
-  frame_buf_mgr.sv    2 frame buffer FREE/WRITING/READY/READING, bit newest
-  isp_ingress.sv      clk_isp → clk_sys, đóng burst ghi 128 B
-  axi_master_wr.sv    AXI4 write master, commit/abort khung theo BRESP
-  row_cmd_gen.sv      tách ROI thành lệnh đọc theo hàng (lead pad / valid / trail pad)
-  page_splitter.sv    chia lệnh đọc thành burst ≤ 16 beat, không vượt 4 KB
-  axi_master_rd.sv    AXI4 read master
-  axis_crop.sv        ghép header + pad + pixel (decimation) thành AXI4-Stream, ≤ 8 B/clk
-  common/             sync_fifo, async_fifo, skid_buffer, rst_sync
-tb/
-  tb_u02_top.sv       toàn hệ thống: ISP VGA, DDR AXI4 ngẫu nhiên, U01 nội tuyến, CPU APB, kiểm từng byte
-  tb_u02_u01m.sv      toàn hệ thống với mô hình U01 tách rời (u01_model.sv)
-  tb_lat.sv           đo latency với DDR lý tưởng (+RLAT, +BLAT, +FASTISP)
-  read_roi.py         đọc file ROI .hex do u01_model xuất (+U01_DUMP)
-  tb_read_path.sv     nhánh đọc row_cmd_gen → axis_crop so với mô hình vàng độc lập
-  tb_axi_master_wr.sv AXI write master với slave ngẫu nhiên, tiêm BRESP lỗi, slave chờ WVALID
-  tb_sched_cpl.sv     scheduler + hàng completion: 20 000 ROI, phần mềm lấy completion chậm
-  tb_fbm_pingpong.sv  frame_buf_mgr 2 buffer: thu hồi khung cũ hơn, không đọc khung ghi dở
-  tb_page_splitter.sv, tb_roi_desc_queue.sv
-sim/                  rtl.f, run_all.do (ModelSim/Questa), run_all_verilator.sh, run_legacy.do
-docs/                 bản đồ thanh ghi, ghi chú review
-legacy/da1/           khối và TB thời ĐA1 – KHÔNG khớp u02_top hiện tại
+*Simulation output: input frame and the seven ROIs received by the NPU model.*
+
+```mermaid
+flowchart LR
+    CAM["Camera<br/>25 MHz"] --> ING["isp_ingress"] --> AWR["axi_master_wr"] -->|AXI4| DDR[("DDR<br/>2 buffers")]
+    DDR -->|AXI4| ARD["axi_master_rd"] --> CROP["axis_crop"] -->|AXI4-Stream| NPU
+    CPU <-->|APB| REG["regfile"] --> Q["roi_desc_queue"] --> SCH["u02_scheduler"]
+    SCH --> GEN["row_cmd_gen"] --> SPL["page_splitter"] --> ARD
+    FBM["frame_buf_mgr"] <--> AWR
+    FBM <--> SCH
 ```
 
-## Giao diện chính
+- **Ping-pong buffers:** a frame is readable only after the write response of its last burst, so an ROI never mixes two frames.
+- **Camera cannot wait:** if DDR stalls too long, the frame is dropped and the last good frame stays valid.
+- **ROI:** 16..128 pixels per side, decimation 1/2/4, may lie partly outside the frame (padding is generated on chip).
+- **AXI:** aligned bursts of at most 16 beats, never across 4 KB. ROIs start only when the NPU has a free buffer.
 
-| Cổng | Mô tả |
-|---|---|
-| APB4 slave | cấu hình, nạp ROI descriptor, đọc completion – [docs/u02_registers.md](docs/u02_registers.md) |
-| ISP (clk_isp) | `isp_valid`, `isp_data[23:0]` = {B, G, R}, `isp_sof`, `isp_eol`; không backpressure |
-| AXI4 master | 64 bit, 1 ID, burst ≤ 16 beat, ≤ 4 burst chờ mỗi chiều; FB0/1 tại 0x8000_0000 / 0x8010_0000 |
-| AXI4-Stream | mỗi ROI: 1 beat header (`tuser = 1`), rồi W×H×3 byte RGB (HWC) liền nhau, `tlast` ở beat cuối |
-| `u01_ibuf_release` | U01 trả 1 credit bộ đệm đầu vào |
+## Results
 
-## Chạy mô phỏng
+Nine testbenches run on Verilator 5.020 and Cadence Xcelium 24.09. Eight are self-checking and pass; `tb_lat` only measures latency.
 
-```tcl
-cd D:/test/sim        ;# trong Transcript ModelSim dùng dấu /
-do run_all.do
+| Cadence Genus 21.1, 150 MHz | No clock gating | Clock gating |
+|---|---:|---:|
+| Cell area | 129,685 µm² | 105,031 µm² |
+| Power, simulated activity | 4.16 mW | 0.52 mW |
+
+Register-to-register timing also closes at 200 MHz (no clock gating, 130,682 µm²).
+
+| ROI (DDR latency 30 cycles) | Cycles | Time at 150 MHz |
+|---|---:|---:|
+| 128×128, decimation 1 | 6,692 | 44.6 µs |
+| 128×128, decimation 2 | 12,836 | 85.6 µs |
+| 64×64, decimation 1 | 1,828 | 12.2 µs |
+
+**Limits:** pre-layout results only. Conformal LEC still reports non-equivalent points, under investigation.
+Clock-domain crossing was checked by simulation only.
+
+## Run
+
+```bash
+cd sim && ./run_all_verilator.sh                 # Verilator 5
+cd sim && vsim -c -do run_all.do                 # ModelSim / Questa
+
+cd syn/scripts && ./run_genus.sh -l slow.lib -p "6.667 5.0"      # Genus
+cd sim && ./activity_xrun.sh                                     # switching activity (Xcelium)
+cd syn/scripts && ./run_genus.sh -l slow.lib -s ../../sim/u02_top.tcf -g
+cd syn/lec && ./run_lec.sh slow.lib ../out/6.667ns               # Conformal
 ```
-Từ cmd: `cd /d D:\test\sim` rồi `vsim -c -do run_all.do`.
-Verilator 5.x: `cd sim && ./run_all_verilator.sh`.
 
-## Lịch sử
+`rtl/` design (top `u02_top`, order in `sim/rtl.f`) · `tb/` testbenches · `sim/` and `syn/` scripts · [docs/u02_registers.md](docs/u02_registers.md) register map
 
-- **Bản thu gọn ĐA2 (nhánh `lite`)** – để vừa khối lượng nhóm 2 người: bỏ timestamp
-  48 bit và deadline; bỏ `roi_cpl_queue` (hàng completion là `sync_fifo`, chỉ
-  scheduler ghi; ROI STALE/INVALID đếm ở DROP_CNT/DROP_LAST); về 2 buffer ping-pong
-  (`newest` thay age matrix); bỏ `sync_fifo.WR_THRU`. Ba tính năng này để cho DATN.
-- **Review 06/11/2026** – [docs/u02_review_2026-11-06.md](docs/u02_review_2026-11-06.md).
-  Commit *"Add regression TBs for bugs 1-3"* chứa TB chạy trên RTL gốc (FAIL),
-  commit kế tiếp sửa RTL (PASS):
-  1. `roi_cpl_queue` mất completion im lặng khi ghi lúc đầy + pop (`sync_fifo.WR_THRU`).
-  2. Completion của ROI đang chạy bị mất khi CPL_INVALID làm đầy hàng
-     (giao thức `cpl_rsv` / `a_room`: hàng luôn giữ 1 chỗ cho ROI đang chạy).
-  3. `frame_buf_mgr` thu hồi nhầm khung mới nhất sau 65.536 khung (age matrix 3×3).
-- **Bộ v2 (phiên làm việc 09/11/2026)** – `regfile`, `axis_crop`, `axi_master_wr`,
-  `row_cmd_gen` (`has_pad` chính xác), `skid_buffer` và các TB toàn hệ thống.
-  `axi_master_wr` phát W không chờ AWREADY (AXI4 A3.3.1). Các sửa lỗi 1–3 ở trên
-  được giữ (thay cho cách vá `b_pend` / so sánh age có dấu của v2).
+## Team
 
-## Latency nhánh đọc (`tb_lat +RLAT=30 +FASTISP`, chu kỳ clk_sys từ dispatch tới tlast)
-
-| ROI | axis_crop v2 (1 pixel/clk) | axis_crop hiện tại (≤ 8 B/clk) | Beat R đọc DDR |
-|---|---:|---:|---:|
-| 128×128 dec1 | 16 424 | 6 692 | 6 272 |
-| 128×128 dec2 | 16 425 | 12 836 | 12 416 |
-| 128×112 dec4 | 28 601 | 21 876 | 21 504 |
-| 64×64 dec1 | 4 136 | 1 828 | 1 600 |
-| 16×16 dec1 | 296 | 196 | 112 |
-| 16×16 toàn pad | 262 | 148 | 0 |
-
-Với axis_crop hiện tại, latency xấp xỉ số beat R: nhánh đọc bị giới hạn bởi băng
-thông AXI chứ không còn bởi axis_crop. Đổi lại axis_crop dùng bộ dịch 128 bit và
-mạch nén byte – cần đối chiếu diện tích khi tổng hợp (mục E).
-
-## Việc còn mở
-
-Xem danh sách trong ghi chú dự án. Chính: frame_id 8 bit (A2), push khi hàng đầy
-chưa ghi vào DROP_LAST (A3), khung mới bị bỏ khi abort/SOF sớm trong lúc buffer kia
-đang được đọc (A4). A5 (throughput axis_crop) đã xử lý – bảng trên.
+- **Ngo Tran Duong Nam:** write path and control (`isp_ingress`, `axi_master_wr`, `async_fifo`, `rst_sync`, `frame_buf_mgr`, `regfile`, `roi_desc_queue`, `u02_scheduler`)
+- **Mai Tran Thien An:** read path and system verification (`row_cmd_gen`, `page_splitter`, `axi_master_rd`, `axis_crop`, `skid_buffer`, `tb_u02_top`, `tb_lat`)

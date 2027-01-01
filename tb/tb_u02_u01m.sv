@@ -1,24 +1,13 @@
 `timescale 1ns/1ps
-// =====================================================================
-// tb_u02_u01m: testbench toàn hệ thống U02 dùng u01_model.sv thay cho U01 thật
-//  (bản tách từ tb_u02_top: phần U01 nay là module riêng, TB chỉ còn scoreboard thụ động)
-//  - Nguồn ISP 640x480 có xóa ngang/dọc kiểu VGA; pixel = hàm(khung, x, y)
-//  - Mô hình DDR AXI4 slave: 1 bộ nhớ chung, trễ 20-40 chu kỳ, READY ngẫu nhiên
-//      +AW_WAIT_W : slave chỉ bật AWREADY khi đã thấy WVALID (hợp lệ theo AXI4 A3.3.1)
-//  - U01 = u01_model (TREADY, credit, thời gian tính, kiểm giao thức)
-//  - Scoreboard: nghe trộm AXIS, so từng byte với ảnh gốc pix(khung, x, y)
-//  - CPU qua APB: đẩy ROI ngẫu nhiên (tràn biên, dec 1/2/4, ROI sai, frame cũ)
-//    và đọc completion; ROI bị bỏ (STALE / INVALID) đối chiếu qua DROP_CNT / DROP_LAST.
-//  - Kiểm tra giao thức: AW/AR/W/AXIS giữ ổn định khi bị chặn, 4 KB, WLAST, TKEEP, TUSER.
-//  Tham số: +FRAMES=n  +AW_WAIT_W  +PADVAL=hh  + các +U01_* của u01_model (xem u01_model.sv)
-// =====================================================================
+
+// tb_u02_u01m - full system with the separate NPU model u01_model
 module tb_u02_u01m;
     import u02_pkg::*;
     logic clk = 0, clk_isp = 0, rst_n = 0;
     always #3.333 clk = ~clk;          // 150 MHz
-    always #19.861 clk_isp = ~clk_isp; // 25,175 MHz
+    always #19.861 clk_isp = ~clk_isp; // 25.175 MHz
 
-    // ---------------- DUT ----------------
+    // DUT
     logic [11:0] paddr; logic psel = 0, penable = 0, pwrite = 0; logic [31:0] pwdata = 0, prdata; logic pready, pslverr, irq;
     logic isp_valid = 0, isp_sof = 0, isp_eol = 0; logic [23:0] isp_data = 0;
     logic [0:0] awid, bid, arid, rid; logic [31:0] awaddr, araddr; logic [7:0] awlen, arlen;
@@ -41,15 +30,12 @@ module tb_u02_u01m;
         .m_axis_tvalid(tvalid), .m_axis_tready(tready), .m_axis_tdata(tdata), .m_axis_tkeep(tkeep),
         .m_axis_tlast(tlast), .m_axis_tuser(tuser), .u01_ibuf_release(ibuf_release));
 
-    // ---------------- U01 (mô hình) ----------------
-    //   Khi có U01 thật: thay "u01_model u01" bằng module U01 thật, giữ nguyên các nối dây
     int u01_recv, u01_done, u01_err;
     u01_model u01 (.clk, .rst_n,
         .s_axis_tvalid(tvalid), .s_axis_tready(tready), .s_axis_tdata(tdata), .s_axis_tkeep(tkeep),
         .s_axis_tlast(tlast), .s_axis_tuser(tuser), .u01_ibuf_release(ibuf_release),
         .roi_recv(u01_recv), .roi_done(u01_done), .errors(u01_err));
 
-    // ---------------- Cấu hình ----------------
     int  N_FRAMES = 3, IBUF_N = 1; bit AW_WAIT_W = 0; logic [7:0] PADV = 8'h00;
     int  errors = 0, cyc = 0;
     always @(posedge clk) cyc <= cyc + 1;
@@ -57,25 +43,23 @@ module tb_u02_u01m;
         errors++; if (errors <= 25) $display("[%0t] ERR %s", $time, s);
     endfunction
 
-    // ---------------- Nội dung ảnh ----------------
     function automatic logic [23:0] pix(input int f, input int x, input int y);
         logic [7:0] r, g, b;
         r = 8'(x + f*3); g = 8'(y ^ (x >> 2)); b = 8'(f*37 + (y >> 1) + (x >> 8));
         return {b, g, r};
     endfunction
 
-    int isp_frame = -1;                 // khung ISP đang phát
-    int fid2frame [int];                // frame_id -> số khung ISP
+    int isp_frame = -1;
+    int fid2frame [int];
     always @(posedge clk) if (dut.u_fbm.alloc_req && dut.u_fbm.alloc_ok)
         fid2frame[int'(dut.u_fbm.alloc_fid)] = isp_frame;
 
-    // ---------------- Bộ nhớ DDR (AXI4 slave) ----------------
     logic [63:0] mem [logic [28:0]];
     function automatic logic [63:0] rdw(input logic [28:0] a);
         return mem.exists(a) ? mem[a] : 64'h0;
     endfunction
 
-    // --- Ghi ---
+    // write
     typedef struct { logic [31:0] addr; int beats; } aw_t;
     aw_t awq[$]; logic [63:0] wbq[$]; bit wlq[$];
     int b_due[$];
@@ -90,45 +74,42 @@ module tb_u02_u01m;
     assign wready  = rnd_w;
 
     always @(posedge clk) if (!rst_n) begin bvalid <= 0; bresp <= 0; bid <= 0; end else begin
-        // ổn định khi bị chặn
-        if (aw_stall && (!awvalid || awaddr != aw_h)) err("AW thay đổi khi bị chặn");
-        if (w_stall  && (!wvalid || wdata != w_h || wlast != wl_h)) err("W thay đổi khi bị chặn");
+        if (aw_stall && (!awvalid || awaddr != aw_h)) err("AW changed while stalled");
+        if (w_stall  && (!wvalid || wdata != w_h || wlast != wl_h)) err("W changed while stalled");
         aw_stall <= awvalid && !awready; aw_h <= awaddr;
         w_stall  <= wvalid && !wready;   w_h  <= wdata; wl_h <= wlast;
         if (awvalid && awready) begin
             aw_t t;
-            if (awlen != 15 || awaddr[6:0] != 0) err($sformatf("AW lạ addr=%h len=%0d", awaddr, awlen));
+            if (awlen != 15 || awaddr[6:0] != 0) err($sformatf("unexpected AW addr=%h len=%0d", awaddr, awlen));
             t.addr = awaddr; t.beats = 0; awq.push_back(t);
         end
         if (wvalid && wready) begin wbq.push_back(wdata); wlq.push_back(wlast); end
-        // ghép W với AW theo thứ tự
         if (awq.size() > 0 && wbq.size() > 0) begin
             logic [63:0] d; bit l;
             d = wbq.pop_front(); l = wlq.pop_front();
             mem[29'((awq[0].addr >> 3) + awq[0].beats)] = d;
             awq[0].beats++;
-            if (l != (awq[0].beats == 16)) err("WLAST sai vị trí");
+            if (l != (awq[0].beats == 16)) err("WLAST in the wrong place");
             if (awq[0].beats == 16) begin void'(awq.pop_front()); b_due.push_back(cyc + 15 + $urandom_range(0, 25)); end
         end
-        // B (bready = 1 trong DUT)
+        // B (bready = 1 in the DUT)
         if (bvalid && bready) bvalid <= 0;
         else if (!bvalid && b_due.size() > 0 && cyc >= b_due[0]) begin
             void'(b_due.pop_front()); bvalid <= 1; bresp <= 0; bid <= 0;
         end
     end
 
-    // --- Đọc ---
     typedef struct { logic [31:0] addr; int len; int due; } ar_t;
     ar_t arq[$]; int rbeat = 0;
     logic ar_stall = 0; logic [31:0] ar_h;
     assign arready = rnd_ar;
     always @(posedge clk) if (!rst_n) begin rvalid <= 0; end else begin
-        if (ar_stall && (!arvalid || araddr != ar_h)) err("AR thay đổi khi bị chặn");
+        if (ar_stall && (!arvalid || araddr != ar_h)) err("AR changed while stalled");
         ar_stall <= arvalid && !arready; ar_h <= araddr;
         if (arvalid && arready) begin
             ar_t t;
             if (arlen > 15) err("ARLEN > 15");
-            if (({20'b0, araddr[11:0]} & ~32'h7) + (arlen + 1) * 8 > 4096) err("AR vượt 4KB");
+            if (({20'b0, araddr[11:0]} & ~32'h7) + (arlen + 1) * 8 > 4096) err("AR crosses 4 KB");
             t.addr = araddr; t.len = arlen + 1; t.due = cyc + 20 + $urandom_range(0, 20); arq.push_back(t);
         end
         if (rvalid && rready) begin
@@ -141,7 +122,6 @@ module tb_u02_u01m;
         end else rvalid <= 0;
     end
 
-    // ---------------- Nguồn ISP ----------------
     task automatic isp_frame_send(input int f);
         isp_frame = f;
         for (int y = 0; y < 480; y++) begin
@@ -156,12 +136,12 @@ module tb_u02_u01m;
     endtask
     bit isp_done = 0;
 
-    // ---------------- APB ----------------
+    // APB
     task automatic apb_wr(input logic [11:0] a, input logic [31:0] d);
         @(negedge clk); paddr = a; pwdata = d; pwrite = 1; psel = 1; penable = 0;
         @(negedge clk); penable = 1;
         @(posedge clk); #0.1;
-        if (pslverr) err($sformatf("PSLVERR khi ghi %h", a));
+        if (pslverr) err($sformatf("PSLVERR on write to %h", a));
         @(negedge clk); psel = 0; penable = 0; pwrite = 0;
     endtask
     task automatic apb_rd(input logic [11:0] a, output logic [31:0] d);
@@ -171,41 +151,37 @@ module tb_u02_u01m;
         @(negedge clk); psel = 0; penable = 0;
     endtask
 
-    // ---------------- Bảng ROI đã gửi ----------------
     typedef struct { int x, y, w, h, dl, fid; int kind; bit got_pkt, pkt_ok, done; } roi_t;
-    // kind: 0 = bình thường, 1 = sai (W/dec), 2 = frame cũ (STALE chắc chắn)
     roi_t rois [int];
     int n_sent = 0, n_cpl = 0, st_cnt [4], n_stale = 0, stale_normal = 0, n_invalid = 0;
 
-    // ROI bị scheduler bỏ vì frame đã bị thu hồi: quan sát xung stale_evt
     always @(posedge clk) if (rst_n && dut.u_sched.stale_evt) begin
         int id_; roi_t r;
         id_ = int'(dut.u_sched.stale_roi_id);
         n_stale++;
-        if (!rois.exists(id_)) err($sformatf("STALE của roi %0d lạ", id_));
+        if (!rois.exists(id_)) err($sformatf("unexpected STALE for roi %0d", id_));
         else begin
             r = rois[id_];
-            if (r.done) err($sformatf("roi %0d STALE sau khi đã có kết quả", id_));
-            if (r.kind == 1) err($sformatf("roi %0d sai mà lại vào hàng đợi", id_));
+            if (r.done) err($sformatf("roi %0d STALE after a result", id_));
+            if (r.kind == 1) err($sformatf("roi %0d is invalid but was queued", id_));
             if (r.kind == 0) stale_normal++;
             r.done = 1; rois[id_] = r;
         end
     end
 
-    // ---------------- Scoreboard U01 (thụ động: chỉ nghe AXIS, không lái tín hiệu nào) ----------------
     logic [7:0] pkt[$]; logic [63:0] hdr; bit in_pkt = 0; int beat_i = 0;
     logic t_stall = 0; logic [63:0] t_h; logic [7:0] k_h; logic l_h, u_h;
     always @(posedge clk) if (rst_n) begin
-        if (t_stall && (!tvalid || tdata != t_h || tkeep != k_h || tlast != l_h || tuser != u_h)) err("AXIS thay đổi khi bị chặn");
+        if (t_stall && (!tvalid || tdata != t_h || tkeep != k_h || tlast != l_h || tuser != u_h)) err("AXIS changed while stalled");
         t_stall <= tvalid && !tready; t_h <= tdata; k_h <= tkeep; l_h <= tlast; u_h <= tuser;
         if (tvalid && tready) begin
             if (!in_pkt) begin
-                if (!tuser[0]) begin err("beat đầu gói không có TUSER"); if ($test$plusargs("DBG")) $display("   tdata=%h tkeep=%h tlast=%b | crop: st=%0d oc=%0d rem=%0d pad_rem=%0d ri_valid=%b first=%b last=%b lead=%0d n=%0d trail=%0d | sched st=%0d", tdata, tkeep, tlast, dut.u_crop.st, dut.u_crop.oc, dut.u_crop.rem, dut.u_crop.pad_rem, dut.u_crop.ri_valid, dut.u_crop.ri.first, dut.u_crop.ri.last, dut.u_crop.ri.lead_pad, dut.u_crop.ri.n_valid, dut.u_crop.ri.trail_pad, dut.u_sched.st); end
-                if (tkeep != 8'hFF || tlast) err("header sai TKEEP/TLAST");
+                if (!tuser[0]) begin err("first beat without TUSER"); if ($test$plusargs("DBG")) $display("   tdata=%h tkeep=%h tlast=%b | crop: st=%0d oc=%0d rem=%0d pad_rem=%0d ri_valid=%b first=%b last=%b lead=%0d n=%0d trail=%0d | sched st=%0d", tdata, tkeep, tlast, dut.u_crop.st, dut.u_crop.oc, dut.u_crop.rem, dut.u_crop.pad_rem, dut.u_crop.ri_valid, dut.u_crop.ri.first, dut.u_crop.ri.last, dut.u_crop.ri.lead_pad, dut.u_crop.ri.n_valid, dut.u_crop.ri.trail_pad, dut.u_sched.st); end
+                if (tkeep != 8'hFF || tlast) err("wrong TKEEP/TLAST on the header");
                 hdr = tdata; in_pkt = 1; pkt.delete();
             end else begin
-                if (tuser[0]) err("TUSER ở beat payload");
-                if (!tlast && tkeep != 8'hFF) err("TKEEP != FF ở beat giữa");
+                if (tuser[0]) err("TUSER on a payload beat");
+                if (!tlast && tkeep != 8'hFF) err("TKEEP != FF in a middle beat");
                 for (int k = 0; k < 8; k++) if (tkeep[k]) pkt.push_back(tdata[k*8 +: 8]);
                 if (tlast) begin if ($test$plusargs("DBG")) $display("[%0t] pkt roi=%0d bytes=%0d", $time, hdr[39:32], pkt.size()); check_pkt(); in_pkt = 0; end
             end
@@ -216,15 +192,15 @@ module tb_u02_u01m;
         int rid_, fr, idx, bad, dec, hp;
         roi_t r;
         rid_ = int'(hdr[39:32]);
-        if (hdr[63:56] != 8'hA5) err("magic sai");
-        if (!rois.exists(rid_)) begin err($sformatf("gói của roi_id %0d không tồn tại", rid_)); return; end
+        if (hdr[63:56] != 8'hA5) err("wrong magic");
+        if (!rois.exists(rid_)) begin err($sformatf("packet for unknown roi_id %0d", rid_)); return; end
         r = rois[rid_];
-        if (r.got_pkt) err($sformatf("roi_id %0d nhận 2 gói", rid_));
+        if (r.got_pkt) err($sformatf("roi_id %0d got 2 packets", rid_));
         r.got_pkt = 1;
         if (hdr[15:0] != 16'(r.w) || hdr[31:16] != 16'(r.h) || hdr[47:40] != 8'(r.fid) || hdr[50:49] != 2'(r.dl))
-            err($sformatf("header roi %0d sai: %h", rid_, hdr));
-        if (pkt.size() != r.w * r.h * 3) err($sformatf("roi %0d: %0d byte, mong đợi %0d", rid_, pkt.size(), r.w*r.h*3));
-        if (!fid2frame.exists(r.fid)) begin err("fid không rõ khung"); return; end
+            err($sformatf("wrong header for roi %0d: %h", rid_, hdr));
+        if (pkt.size() != r.w * r.h * 3) err($sformatf("roi %0d: %0d bytes, expected %0d", rid_, pkt.size(), r.w*r.h*3));
+        if (!fid2frame.exists(r.fid)) begin err("fid of an unknown frame"); return; end
         fr = fid2frame[r.fid]; dec = 1 << r.dl; bad = 0; idx = 0; hp = 0;
         for (int yy = 0; yy < r.h; yy++)
             for (int xx = 0; xx < r.w; xx++) begin
@@ -234,19 +210,19 @@ module tb_u02_u01m;
                 else e = pix(fr, sx, sy);
                 for (int c = 0; c < 3; c++) begin
                     if (idx < pkt.size() && pkt[idx] != e[c*8 +: 8]) begin
-                        if (bad == 0) err($sformatf("roi %0d (x=%0d y=%0d W=%0d H=%0d dec=%0d, khung %0d) sai byte tại pixel (%0d,%0d): %h != %h",
+                        if (bad == 0) err($sformatf("roi %0d (x=%0d y=%0d W=%0d H=%0d dec=%0d, frame %0d) wrong byte at pixel (%0d,%0d): %h != %h",
                                                      rid_, r.x, r.y, r.w, r.h, dec, fr, xx, yy, pkt[idx], e[c*8 +: 8]));
                         bad++;
                     end
                     idx++;
                 end
             end
-        if (hdr[48] != 1'(hp)) err($sformatf("roi %0d has_pad=%0b mong đợi %0b", rid_, hdr[48], hp));
+        if (hdr[48] != 1'(hp)) err($sformatf("roi %0d has_pad=%0b expected %0b", rid_, hdr[48], hp));
         r.pkt_ok = (bad == 0);
         rois[rid_] = r;
     endtask
 
-    // ---------------- CPU ----------------
+    // CPU
     task automatic push_roi(input int fid, input int kind, input int rid_);
         roi_t r; logic [31:0] lo, hi; int w, h;
         r.kind = kind; r.got_pkt = 0; r.pkt_ok = 0; r.done = 0;
@@ -268,10 +244,9 @@ module tb_u02_u01m;
         apb_wr(12'h034, 32'h1);
         n_sent++;
         if (kind == 1) begin
-            // descriptor sai: bị từ chối ngay, ghi vào DROP_LAST
             apb_rd(12'h088, lo);
             if (!lo[31] || !lo[16] || lo[7:0] != 8'(rid_) || lo[15:8] != 8'(r.fid))
-                err($sformatf("DROP_LAST sau ROI sai %0d = %h", rid_, lo));
+                err($sformatf("DROP_LAST after invalid ROI %0d = %h", rid_, lo));
             r.done = 1; rois[rid_] = r; n_invalid++;
         end
     endtask
@@ -284,22 +259,22 @@ module tb_u02_u01m;
             apb_rd(12'h05C, bd); apb_rd(12'h060, bs);
             apb_wr(12'h064, 32'h1);
             n_cpl++; st_cnt[st]++;
-            if (!rois.exists(rid_)) err($sformatf("completion của roi %0d lạ", rid_));
+            if (!rois.exists(rid_)) err($sformatf("unexpected completion for roi %0d", rid_));
             else begin
                 r = rois[rid_];
-                if (r.done) err($sformatf("roi %0d có 2 completion", rid_));
+                if (r.done) err($sformatf("roi %0d has 2 completions", rid_));
                 r.done = 1;
                 case (st)
                     0: begin   // OK
-                        if (r.kind == 1 || r.kind == 2) err($sformatf("roi %0d (kind %0d) lẽ ra không OK", rid_, r.kind));
-                        if (!r.got_pkt) err($sformatf("roi %0d OK nhưng U01 chưa nhận gói", rid_));
+                        if (r.kind == 1 || r.kind == 2) err($sformatf("roi %0d (kind %0d) should not be OK", rid_, r.kind));
+                        if (!r.got_pkt) err($sformatf("roi %0d OK but the NPU got no packet", rid_));
                         if (bs != 32'(r.w*r.h*3)) err($sformatf("roi %0d bytes_stream=%0d", rid_, bs));
                     end
-                    1: ;       // BUS_ERR (mô hình DDR không sinh lỗi -> không mong đợi)
+                    1: ;
                     default: err($sformatf("roi %0d status %0d", rid_, st));
                 endcase
-                if (st == 1) err($sformatf("roi %0d BUS_ERR không mong đợi", rid_));
-                if (st != 0 && r.got_pkt) err($sformatf("roi %0d status %0d nhưng U01 lại nhận gói", rid_, st));
+                if (st == 1) err($sformatf("roi %0d unexpected BUS_ERR", rid_));
+                if (st != 0 && r.got_pkt) err($sformatf("roi %0d status %0d but the NPU got a packet", rid_, st));
                 rois[rid_] = r;
             end
             apb_rd(12'h040, id);
@@ -309,8 +284,8 @@ module tb_u02_u01m;
         logic [31:0] st, v;
         int rid_ = 0, fid, kind, nb;
         if ($value$plusargs("FRAMES=%d", N_FRAMES)) ;
-        if ($value$plusargs("U01_IBUF_N=%d", IBUF_N)) ;   // cùng plusarg với u01_model
-        if ($value$plusargs("NEG_IBUF_N=%d", IBUF_N)) ;   // thử âm: cố tình ghi IBUF_N của U02 khác U01 → u01_model phải báo lỗi credit
+        if ($value$plusargs("U01_IBUF_N=%d", IBUF_N)) ;
+        if ($value$plusargs("NEG_IBUF_N=%d", IBUF_N)) ;
         if ($value$plusargs("PADVAL=%h", PADV)) ;
         AW_WAIT_W = $test$plusargs("AW_WAIT_W");
         paddr = 0;
@@ -323,7 +298,6 @@ module tb_u02_u01m;
         fork
             begin for (int f = 0; f < N_FRAMES; f++) isp_frame_send(f); isp_done = 1; end
             begin
-                // chờ khung đầu tiên commit
                 st = 0;
                 while (!st[8] && !isp_done) apb_rd(12'h070, st);
                 while (!isp_done) begin
@@ -338,8 +312,6 @@ module tb_u02_u01m;
                     repeat ($urandom_range(500, 20000)) @(negedge clk);
                     drain_cpl();
                 end
-                // xả hết
-                // U01 mô hình tính chậm (≈0,76 ms / ROI 128x128) → chờ tới khi đủ completion (tối đa ~40 ms)
                 for (int t = 0; t < 30 && n_cpl + n_stale + n_invalid < n_sent; t++) begin
                     repeat (200000) @(negedge clk);
                     drain_cpl();
@@ -349,31 +321,30 @@ module tb_u02_u01m;
         begin
             int lost; lost = 0;
             foreach (rois[i]) if (!rois[i].done) lost++;
-            if (lost) err($sformatf("%0d ROI không có kết quả (completion / STALE / INVALID)", lost));
+            if (lost) err($sformatf("%0d ROIs without a result (completion / STALE / INVALID)", lost));
         end
         apb_rd(12'h084, v);
         if (v[15:0] != 16'(n_stale) || v[31:16] != 16'(n_invalid))
-            err($sformatf("DROP_CNT = %h, mong đợi STALE=%0d INVALID=%0d", v, n_stale, n_invalid));
+            err($sformatf("DROP_CNT = %h, expected STALE=%0d INVALID=%0d", v, n_stale, n_invalid));
         apb_rd(12'h074, v);
         $display("------------------------------------------------------------");
-        $display("tb_u02_u01m: khung ISP=%0d commit=%0d abort=%0d | ROI gửi=%0d completion=%0d",
+        $display("tb_u02_u01m: ISP frames=%0d commit=%0d abort=%0d | ROIs sent=%0d completion=%0d",
                  N_FRAMES, v[15:0], v[31:16], n_sent, n_cpl);
-        $display("  OK=%0d BUS_ERR=%0d | bị bỏ: STALE=%0d (trong đó ROI thường bị STALE=%0d) INVALID=%0d",
+        $display("  OK=%0d BUS_ERR=%0d | dropped: STALE=%0d (normal ROIs among them: %0d) INVALID=%0d",
                  st_cnt[0], st_cnt[1], n_stale, stale_normal, n_invalid);
-        $display("  U01_MODEL: nhận %0d ROI, tính xong %0d, lỗi giao thức %0d", u01_recv, u01_done, u01_err);
+        $display("  U01_MODEL: received %0d ROIs, finished %0d, protocol errors %0d", u01_recv, u01_done, u01_err);
         errors += u01_err;
-        $display("  LỖI = %0d %s", errors, errors == 0 ? "-> PASS" : "-> FAIL");
+        $display("  ERRORS = %0d %s", errors, errors == 0 ? "-> PASS" : "-> FAIL");
         $display("------------------------------------------------------------");
         $finish;
     end
 
-    // Watchdog: khung không commit được -> treo
     int last_commit_cyc = 0;
     always @(posedge clk) if (dut.u_fbm.commit_evt) last_commit_cyc <= cyc;
     always @(posedge clk) if (rst_n && cyc - last_commit_cyc > 6_000_000) begin
-        $display("[%0t] TREO: không có khung nào commit trong 40 ms. awvalid=%0b awready=%0b wvalid=%0b ost=%0d wq=%0d",
+        $display("[%0t] HANG: no frame committed within 40 ms. awvalid=%0b awready=%0b wvalid=%0b ost=%0d wq=%0d",
                  $time, awvalid, awready, wvalid, dut.u_wr.ost, dut.u_wr.wq);
-        $display("  LỖI = %0d -> FAIL (deadlock)", errors + 1);
+        $display("  ERRORS = %0d -> FAIL (deadlock)", errors + 1);
         $finish;
     end
 endmodule

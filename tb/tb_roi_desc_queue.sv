@@ -1,9 +1,6 @@
 `timescale 1ns / 1ps
-// Kiểm tra roi_desc_queue (bản dùng u02_roi_desc_t, sâu 16):
-//  - so dữ liệu/thứ tự với mô hình FIFO tham chiếu
-//  - push khi đầy + pop cùng chu kỳ phải được nhận
-//  - push khi đầy và không pop phải bật xung overflow (không mất im lặng)
-//  - count phải khớp số phần tử trong mô hình
+
+// tb_roi_desc_queue - ROI queue against a FIFO model, full and overflow cases
 module tb_roi_desc_queue;
     import u02_pkg::*;
 
@@ -39,7 +36,6 @@ module tb_roi_desc_queue;
         return d;
     endfunction
 
-    // Kiểm tra tại cạnh lên, trước khi DUT cập nhật
     always @(posedge clk) begin
         if (rst_n) begin
             if (count != model.size()) err_count++;
@@ -50,7 +46,7 @@ module tb_roi_desc_queue;
                 pops++;
             end
             if (push) begin
-                if (model.size() < ROI_QUEUE_DEPTH) begin      // còn chỗ (tính sau pop)
+                if (model.size() < ROI_QUEUE_DEPTH) begin
                     if (!push_ok || overflow) err_ovf++;
                     if (full) full_pop_accepted++;
                     model.push_back(in_desc);
@@ -74,11 +70,11 @@ module tb_roi_desc_queue;
         end
         @(negedge clk); push = 0; pop = 0;
         repeat (2) @(posedge clk);
-        $display("[tb_roi_desc_queue] push nhan %0d, pop %0d", pushes, pops);
-        $display("[tb_roi_desc_queue] loi du lieu/thu tu %0d, loi count/empty %0d, loi co overflow %0d",
+        $display("[tb_roi_desc_queue] accepted pushes %0d, pop %0d", pushes, pops);
+        $display("[tb_roi_desc_queue] data/order errors %0d, count/empty errors %0d, overflow errors %0d",
                  err_data, err_count, err_ovf);
-        $display("[tb_roi_desc_queue] push khi day nhung co pop cung chu ky -> duoc nhan: %0d lan", full_pop_accepted);
-        $display("[tb_roi_desc_queue] push bi tu choi (day, khong pop): %0d lan, deu co xung overflow", ovf_expected);
+        $display("[tb_roi_desc_queue] push while full with a pop in the same cycle, accepted: %0d", full_pop_accepted);
+        $display("[tb_roi_desc_queue] rejected pushes (full, no pop): %0d, all with an overflow pulse", ovf_expected);
         $display("[tb_roi_desc_queue] %s", (err_data + err_count + err_ovf == 0) ? "PASS" : "FAIL");
         $finish;
     end

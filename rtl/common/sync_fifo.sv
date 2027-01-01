@@ -1,12 +1,9 @@
 `timescale 1ns / 1ps
 
-// FIFO đồng bộ, đầu ra FWFT (rd_data hợp lệ khi !empty).
-// DEPTH phải là lũy thừa của 2. Bộ nhớ không reset.
-// Chỉ ghi khi !full: các module dùng FIFO này đều lấy ready = !full,
-// không có đường tổ hợp từ rd_en sang phía ghi.
+/* sync_fifo - single-clock FIFO with first-word fall-through (FWFT) */
 module sync_fifo #(
-    parameter int DW      = 8,
-    parameter int DEPTH   = 16
+    parameter int DW      = 8,     /* data width */
+    parameter int DEPTH   = 16     /* number of entries, power of 2 */
 )(
     input  logic                    clk,
     input  logic                    rst_n,
@@ -21,24 +18,26 @@ module sync_fifo #(
     localparam int PW = $clog2(DEPTH);
 
     // synopsys translate_off
-    initial if ((1 << PW) != DEPTH) $fatal(1, "sync_fifo: DEPTH=%0d khong phai luy thua cua 2", DEPTH);
+    initial if ((1 << PW) != DEPTH) $fatal(1, "sync_fifo: DEPTH=%0d is not a power of 2", DEPTH);
     // synopsys translate_on
 
     logic [DW-1:0] mem [DEPTH];
     logic [PW:0]   wptr, rptr;
 
-    wire do_rd = rd_en && !empty;
-    wire do_wr = wr_en && !full;
+    wire do_rd = rd_en && !empty;   /* a read is ignored when empty */
+    wire do_wr = wr_en && !full;    /* a write is ignored when full */
 
     assign count   = wptr - rptr;
     assign empty   = (wptr == rptr);
     assign full    = (count == (PW+1)'(DEPTH));
-    assign rd_data = mem[rptr[PW-1:0]];
+    assign rd_data = mem[rptr[PW-1:0]];   /* FWFT: combinational read of the head */
 
+    /* Memory: written on do_wr, never reset */
     always_ff @(posedge clk) begin
         if (do_wr) mem[wptr[PW-1:0]] <= wr_data;
     end
 
+    /* Pointers */
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             wptr <= '0;

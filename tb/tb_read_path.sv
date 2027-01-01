@@ -1,23 +1,13 @@
 `timescale 1ns / 1ps
 
-// =====================================================================
-// tb_read_path: kiểm nhánh đọc row_cmd_gen -> page_splitter ->
-// axi_master_rd -> axis_crop (kèm FIFO row_info như u02_top) với:
-//   - DDR mô hình: 1 khung 640x480 RGB888 ngẫu nhiên tại FB1_BASE,
-//     ARREADY / khoảng trống R ngẫu nhiên, tiêm RRESP lỗi cho vài ROI.
-//   - U01 mô hình: TREADY ngẫu nhiên.
-//   - Mô hình vàng tính trực tiếp từ (x, y, W, H, dec): pixel ngõ ra
-//     (r, c) = ảnh[y + r*dec][x + c*dec] nếu trong khung, ngược lại pad.
-// Kiểm: header (magic, W, H, ids, dec, has_pad), toàn bộ payload theo byte,
-// tkeep / tlast / tuser, roi_done & roi_err, số beat R = dự đoán từ địa chỉ.
-// =====================================================================
+// tb_read_path - row_cmd_gen to axis_crop against an independent golden model
 module tb_read_path;
     import u02_pkg::*;
 
     logic clk = 0, rst_n = 0;
     always #5 clk = ~clk;
 
-    // ---------------- DUT ----------------
+    // DUT
     logic          start = 0;
     u02_roi_desc_t desc = '0;
     logic [31:0]   base = FB1_BASE_ADDR;
@@ -101,7 +91,7 @@ module tb_read_path;
 
     int  errors = 0;
 
-    // ---------------- DDR ----------------
+    // DDR
     localparam int FSZ = FRAME_SIZE_B;
     logic [7:0] img [0:FSZ-1];
     initial for (int i = 0; i < FSZ; i++) img[i] = 8'($urandom);
@@ -109,7 +99,7 @@ module tb_read_path;
     int  ar_q_addr [$];
     int  ar_q_len  [$];
     int  r_beat = 0;
-    bit  inject_err = 0;          // ROI hiện tại: tiêm RRESP lỗi vào 1 beat
+    bit  inject_err = 0;
     bit  err_done   = 0;
     int  n_ar = 0, n_rbeats = 0;
 
@@ -117,9 +107,9 @@ module tb_read_path;
         arready <= ($urandom % 100) < 70;
         if (rst_n && arvalid && arready) begin
             if (araddr < base || (araddr & ~7) + (arlen+1)*8 > base + FSZ) begin
-                errors++; $display("LOI: AR ngoai khung %h", araddr);
+                errors++; $display("ERROR: AR outside the frame %h", araddr);
             end
-            if (((araddr & ~7) & 32'hFFF) + (arlen+1)*8 > 4096) begin errors++; $display("LOI: AR vuot 4KB %h", araddr); end
+            if (((araddr & ~7) & 32'hFFF) + (arlen+1)*8 > 4096) begin errors++; $display("ERROR: AR crosses 4 KB %h", araddr); end
             ar_q_addr.push_back(araddr);
             ar_q_len.push_back(arlen + 1);
             n_ar++;
@@ -147,11 +137,10 @@ module tb_read_path;
         end
     end
 
-    // ---------------- U01 ----------------
+    // U01
     int tready_pct = 70;
     always @(posedge clk) tready <= ($urandom % 100) < tready_pct;
 
-    // ---------------- Mô hình vàng & so sánh ----------------
     logic [7:0] exp_bytes [$];
     logic [63:0] exp_hdr;
     int  got_beats, got_bytes;
@@ -159,7 +148,7 @@ module tb_read_path;
     int  done_cnt = 0;
     bit  done_err;
 
-    function automatic int fl_div(input int a, input int b);   // chia làm tròn xuống
+    function automatic int fl_div(input int a, input int b);
         return (a >= 0) ? a / b : -((-a + b - 1) / b);
     endfunction
 
@@ -178,7 +167,7 @@ module tb_read_path;
                         exp_bytes.push_back(img[sy*FRAME_STRIDE_B + sx*3 + b]);
                     else begin
                         exp_bytes.push_back(pad_val);
-                        has_pad = 1;                 // có ít nhất 1 pixel ngõ ra là pad
+                        has_pad = 1;
                     end
             end
         exp_hdr = {HEADER_MAGIC, 5'b0, 2'(dl), has_pad, desc.frame_id, desc.roi_id, 16'(h), 16'(w)};
@@ -187,25 +176,25 @@ module tb_read_path;
     always @(posedge clk) if (rst_n) begin
         if (tvalid && tready) begin
             if (!seen_hdr) begin
-                if (!tuser[0] || tkeep != 8'hFF || tlast) begin errors++; $display("LOI: beat header sai co"); end
-                if (tdata != exp_hdr) begin errors++; $display("LOI: header %h, ky vong %h", tdata, exp_hdr); end
+                if (!tuser[0] || tkeep != 8'hFF || tlast) begin errors++; $display("ERROR: wrong flags on the header beat"); end
+                if (tdata != exp_hdr) begin errors++; $display("ERROR: header %h, expected %h", tdata, exp_hdr); end
                 seen_hdr = 1;
             end else begin
-                if (tuser[0]) begin errors++; $display("LOI: tuser o payload"); end
-                if (seen_last) begin errors++; $display("LOI: beat sau tlast"); end
+                if (tuser[0]) begin errors++; $display("ERROR: tuser on payload"); end
+                if (seen_last) begin errors++; $display("ERROR: beat after tlast"); end
                 for (int b = 0; b < 8; b++) begin
                     if (tkeep[b]) begin
-                        if (got_bytes >= exp_bytes.size()) begin errors++; $display("LOI: thua byte"); end
+                        if (got_bytes >= exp_bytes.size()) begin errors++; $display("ERROR: extra byte"); end
                         else if (tdata[b*8 +: 8] !== exp_bytes[got_bytes]) begin
-                            if (errors < 10) $display("LOI: byte %0d = %h, ky vong %h", got_bytes,
+                            if (errors < 10) $display("ERROR: byte %0d = %h, expected %h", got_bytes,
                                                       tdata[b*8 +: 8], exp_bytes[got_bytes]);
                             errors++;
                         end
                         got_bytes++;
                     end
                 end
-                if (!tlast && tkeep != 8'hFF) begin errors++; $display("LOI: tkeep thieu o beat giua"); end
-                if (tlast && tkeep != 8'(2**((exp_bytes.size()-1)%8+1)-1)) begin errors++; $display("LOI: tkeep beat cuoi %h", tkeep); end
+                if (!tlast && tkeep != 8'hFF) begin errors++; $display("ERROR: partial tkeep in a middle beat"); end
+                if (tlast && tkeep != 8'(2**((exp_bytes.size()-1)%8+1)-1)) begin errors++; $display("ERROR: tkeep of the last beat %h", tkeep); end
                 if (tlast) seen_last = 1;
                 got_beats++;
             end
@@ -227,7 +216,6 @@ module tb_read_path;
         desc.roi_id   = 8'(n_roi);
         desc.frame_id = 8'(n_roi >> 8);
         build_expected(x, y, w, h, dl);
-        // số beat R dự đoán: mỗi hàng trong khung đọc [first, last] pixel hợp lệ
         exp_rbeats = 0;
         begin
             int dec, c0, c1;
@@ -253,12 +241,12 @@ module tb_read_path;
         guard = 0;
         while (done_cnt == n_roi && guard < 200000) begin step(); guard++; end
         repeat (2) step();
-        if (guard >= 200000) begin errors++; $display("LOI: ROI %0d treo (x=%0d y=%0d %0dx%0d dec=%0d)", n_roi, x, y, w, h, 1<<dl); end
+        if (guard >= 200000) begin errors++; $display("ERROR: ROI %0d hangs (x=%0d y=%0d %0dx%0d dec=%0d)", n_roi, x, y, w, h, 1<<dl); end
         if (got_bytes != exp_bytes.size() || !seen_last) begin
-            errors++; $display("LOI ROI %0d: %0d/%0d byte, tlast=%0d", n_roi, got_bytes, exp_bytes.size(), seen_last);
+            errors++; $display("ERROR ROI %0d: %0d/%0d bytes, tlast=%0d", n_roi, got_bytes, exp_bytes.size(), seen_last);
         end
-        if (n_rbeats != exp_rbeats) begin errors++; $display("LOI ROI %0d: %0d beat R, ky vong %0d", n_roi, n_rbeats, exp_rbeats); end
-        if (done_err != (err && err_done)) begin errors++; $display("LOI ROI %0d: roi_err=%0d ky vong %0d", n_roi, done_err, err && err_done); end
+        if (n_rbeats != exp_rbeats) begin errors++; $display("ERROR ROI %0d: %0d R beats, expected %0d", n_roi, n_rbeats, exp_rbeats); end
+        if (done_err != (err && err_done)) begin errors++; $display("ERROR ROI %0d: roi_err=%0d expected %0d", n_roi, done_err, err && err_done); end
         n_roi++;
         if (($urandom % 3) == 0) repeat ($urandom % 10) step();
     endtask
@@ -269,29 +257,27 @@ module tb_read_path;
         rst_n = 1;
         repeat (2) step();
 
-        // ---------- Định hướng ----------
         run_roi(0, 0, 16, 16, 0);
         run_roi(100, 50, 128, 128, 0);
-        run_roi(-5, 7, 33, 17, 1);               // ví dụ tài liệu (x = -5, dec = 2)
-        run_roi(-200, 0, 16, 16, 0);              // hoàn toàn bên trái
-        run_roi(700, 10, 16, 20, 2);              // hoàn toàn bên phải
-        run_roi(10, -300, 20, 16, 1);             // hoàn toàn phía trên
-        run_roi(10, 470, 20, 30, 0);              // tràn dưới
-        run_roi(577, 3, 16, 16, 2);               // không có pad dù x + W*dec > 640 (review mục 4)
-        run_roi(-37, -41, 128, 128, 2);           // tràn trái + trên, dec 4
-        run_roi(630, 475, 128, 128, 0);           // góc phải dưới
-        run_roi(1, 1, 17, 19, 0);                 // W*3 lẻ, beat cuối thiếu
+        run_roi(-5, 7, 33, 17, 1);
+        run_roi(-200, 0, 16, 16, 0);
+        run_roi(700, 10, 16, 20, 2);
+        run_roi(10, -300, 20, 16, 1);
+        run_roi(10, 470, 20, 30, 0);
+        run_roi(577, 3, 16, 16, 2);
+        run_roi(-37, -41, 128, 128, 2);
+        run_roi(630, 475, 128, 128, 0);
+        run_roi(1, 1, 17, 19, 0);
         pad_val = 8'h80;
-        run_roi(-3, -3, 21, 16, 1);               // pad khác 0
+        run_roi(-3, -3, 21, 16, 1);
         tready_pct = 100;
-        run_roi(0, 0, 128, 128, 0);               // không backpressure
+        run_roi(0, 0, 128, 128, 0);
         tready_pct = 15;
-        run_roi(5, 5, 64, 32, 1);                 // backpressure nặng
+        run_roi(5, 5, 64, 32, 1);
         tready_pct = 70;
-        run_roi(200, 200, 40, 40, 0, 1);          // RRESP lỗi
-        $display("Dinh huong: %0d ROI, loi %0d", n_roi, errors);
+        run_roi(200, 200, 40, 40, 0, 1);
+        $display("Directed: %0d ROIs, errors %0d", n_roi, errors);
 
-        // ---------- Ngẫu nhiên ----------
         e0 = errors;
         for (int i = 0; i < 400; i++) begin
             int w, h, dl, x, y;
@@ -304,10 +290,10 @@ module tb_read_path;
             tready_pct = 20 + $urandom % 81;
             run_roi(x, y, w, h, dl, ($urandom % 20) == 0);
         end
-        $display("Ngau nhien: 400 ROI, loi %0d", errors - e0);
+        $display("Random: 400 ROIs, errors %0d", errors - e0);
 
         if (errors == 0) $display("==== tb_read_path: PASS ====");
-        else             $display("==== tb_read_path: FAIL (%0d loi) ====", errors);
+        else             $display("==== tb_read_path: FAIL (%0d errors) ====", errors);
         $finish;
     end
 endmodule

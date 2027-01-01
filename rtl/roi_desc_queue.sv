@@ -1,28 +1,26 @@
 `timescale 1ns / 1ps
 
-// Hàng đợi descriptor ROI (FIFO, đầu ra FWFT).
-// - Nhận push cả khi đầy nếu cùng chu kỳ có pop (ô vừa được giải phóng).
-// - Push bị từ chối -> xung overflow để regfile chốt cờ lỗi (không mất im lặng).
+/* roi_desc_queue - FIFO of ROI descriptors (first-word fall-through) */
 module roi_desc_queue
     import u02_pkg::*;
 #(
-    parameter int DEPTH = ROI_QUEUE_DEPTH           // bắt buộc là lũy thừa của 2
+    parameter int DEPTH = ROI_QUEUE_DEPTH           /* must be a power of 2 */
 )(
     input  logic                    clk,
     input  logic                    rst_n,
 
-    // Ghi (từ regfile)
+    /* write side (from regfile) */
     input  logic                    push,
     input  u02_roi_desc_t           in_desc,
-    output logic                    push_ok,        // xung: push được nhận
-    output logic                    overflow,       // xung: push bị từ chối vì đầy
+    output logic                    push_ok,        /* pulse: push accepted */
+    output logic                    overflow,       /* pulse: push refused because full */
 
-    // Đọc (sang scheduler / addr_gen_2d)
+    /* read side (to u02_scheduler) */
     input  logic                    pop,
-    output u02_roi_desc_t           out_desc,       // FWFT: hợp lệ khi valid = 1
+    output u02_roi_desc_t           out_desc,       /* FWFT: valid when valid = 1 */
     output logic                    valid,
 
-    // Trạng thái
+    /* status */
     output logic                    empty,
     output logic                    full,
     output logic                    almost_full,
@@ -34,12 +32,12 @@ module roi_desc_queue
     // synopsys translate_off
     initial begin
         if ((1 << PW) != DEPTH)
-            $fatal(1, "roi_desc_queue: DEPTH=%0d khong phai luy thua cua 2", DEPTH);
+            $fatal(1, "roi_desc_queue: DEPTH=%0d is not a power of 2", DEPTH);
     end
     // synopsys translate_on
 
     u02_roi_desc_t mem [DEPTH];
-    logic [PW:0]   wr_ptr, rd_ptr;
+    logic [PW:0]   wr_ptr, rd_ptr;      /* one extra bit: equal = empty */
 
     assign count       = wr_ptr - rd_ptr;
     assign empty       = (wr_ptr == rd_ptr);
@@ -48,12 +46,12 @@ module roi_desc_queue
     assign valid       = !empty;
 
     wire do_pop  = pop && !empty;
-    wire do_push = push && (!full || do_pop);
+    wire do_push = push && (!full || do_pop);   /* full + pop in the same cycle is allowed */
 
     assign push_ok  = do_push;
     assign overflow = push && !do_push;
 
-    // Bộ nhớ: không reset (ánh xạ được sang SRAM/register file)
+    /* Memory has no reset (saves area) */
     always_ff @(posedge clk) begin
         if (do_push)
             mem[wr_ptr[PW-1:0]] <= in_desc;

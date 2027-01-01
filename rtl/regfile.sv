@@ -1,40 +1,6 @@
 `timescale 1ns / 1ps
 
-// Thanh ghi APB của U02 (cùng miền clk_sys với toàn bộ U02).
-//
-// Bản đồ thanh ghi (cửa sổ 4 KB, byte address) - bản thu gọn ĐA2, 21 thanh ghi:
-//   0x000 CTRL      RW   [0] enable (xử lý ROI)   [1] cap_enable (ghi khung từ ISP)
-//   0x004 STATUS    RO/W1C
-//                        [0] busy (RO)        [1] done (W1C, sticky)
-//                        [2] q_full (RO)      [3] q_empty (RO)
-//                        [4] err_overflow (W1C, push khi hàng đợi đầy)
-//                        [5] err_invalid  (W1C, descriptor sai W/H/dec)
-//                        [6] err_stale    (W1C, ROI bị bỏ vì frame đã bị thu hồi)
-//                        [7] cpl_valid (RO)
-//                        [12:8] q_count (RO)   [20:16] cpl_count (RO)
-//   0x008 IRQ_EN    RW   [1] done  [4] err_overflow  [5] err_invalid  [6] err_stale  [7] cpl_valid
-//   0x00C PAD_VAL   RW   [7:0]   giá trị byte chèn lề (mặc định 0x00)
-//   0x010 CAP       RO   [7:0] ROI_MIN  [15:8] ROI_MAX  [23:16] QUEUE_DEPTH  [31:24] VERSION
-//   0x014 IBUF_N    RW   [3:0]   số bộ đệm đầu vào của U01 (credit ban đầu)
-//   0x020 ROI_POS   RW   [11:0] x (có dấu)   [27:16] y (có dấu)
-//   0x024 ROI_DIM   RW   [7:0]  W            [23:16] H
-//   0x028 ROI_ID    RW   [7:0]  roi_id       [15:8] frame_id   [17:16] dec_log2
-//   0x034 ROI_PUSH  WO   ghi bit0 = 1 -> kiểm tra & đẩy descriptor; đọc luôn ra 0
-//   ---- Completion (đầu hàng completion) ----
-//   0x040 CPL_ID       RO  [7:0] roi_id  [15:8] frame_id  [17:16] status  [31] valid
-//   0x05C CPL_BYTES_DDR    RO  [19:0]
-//   0x060 CPL_BYTES_STREAM RO  [15:0]
-//   0x064 CPL_POP      WO  ghi bit0 = 1 -> bỏ entry đầu hàng
-//   ---- Thống kê ----
-//   0x070 FRAME_STAT   RO  [7:0] latest_fid  [8] latest_valid
-//   0x074 FRAME_CNT0   RO  [15:0] committed  [31:16] aborted
-//   0x078 FRAME_CNT1   RO  [15:0] recycled   [31:16] denied
-//   0x07C ERR_CNT      RO  [15:0] isp_ovf    [31:16] frame_err
-//   0x080 BUS_ERR_CNT  RO  [15:0] số BRESP/RRESP lỗi
-//   0x084 DROP_CNT     RO  [15:0] số ROI STALE   [31:16] số ROI INVALID
-//   0x088 DROP_LAST    RO  ROI bị bỏ gần nhất: [7:0] roi_id  [15:8] frame_id
-//                          [16] lý do (0 = STALE, 1 = INVALID)  [31] valid
-// Địa chỉ ngoài bản đồ: PSLVERR = 1, PRDATA = 0.
+/* regfile - APB registers of U02 (clk_sys domain, like the rest of U02) */
 module regfile
     import u02_pkg::*;
 #(
@@ -43,7 +9,7 @@ module regfile
     input  logic                         clk,
     input  logic                         rst_n,
 
-    // APB4 slave
+    /* APB slave */
     input  logic [PADDR_W-1:0]           paddr,
     input  logic                         psel,
     input  logic                         penable,
@@ -53,36 +19,36 @@ module regfile
     output logic                         pready,
     output logic                         pslverr,
 
-    // Cấu hình
+    /* configuration */
     output logic                         cfg_enable,
     output logic                         cfg_cap_enable,
     output logic [7:0]                   cfg_pad_val,
     output logic [3:0]                   cfg_ibuf_n,
 
-    // Đẩy descriptor sang roi_desc_queue
+    /* push descriptors into roi_desc_queue */
     output logic                         q_push,
     output u02_roi_desc_t                q_desc,
-    input  logic                         q_overflow,    // xung từ roi_desc_queue
+    input  logic                         q_overflow,    /* pulse from roi_desc_queue */
     input  logic                         q_full,
     input  logic                         q_empty,
     input  logic [$clog2(ROI_QUEUE_DEPTH):0] q_count,
 
-    // Trạng thái phần cứng
+    /* hardware status */
     input  logic                         hw_busy,
-    input  logic                         hw_done,       // xung 1 chu kỳ khi xong 1 ROI
+    input  logic                         hw_done,       /* 1-cycle pulse when a ROI finishes */
 
-    // ROI bị scheduler bỏ (STALE)
+    /* ROI dropped by the scheduler (STALE) */
     input  logic                         stale_evt,
     input  logic [7:0]                   stale_roi_id,
     input  logic [7:0]                   stale_frame_id,
 
-    // Hàng completion
+    /* completion FIFO */
     input  logic                         cpl_valid,
     input  u02_roi_cpl_t                 cpl_head,
     input  logic [$clog2(ROI_QUEUE_DEPTH):0] cpl_count,
     output logic                         cpl_pop,
 
-    // Thống kê khung
+    /* frame statistics */
     input  logic [7:0]                   fb_latest_fid,
     input  logic                         fb_latest_valid,
     input  logic [15:0]                  fb_cnt_committed,
@@ -121,7 +87,7 @@ module regfile
     localparam logic [11:0] A_DROP_LAST = 12'h088;
 
     wire [11:0] addr     = 12'(paddr);
-    wire        apb_acc  = psel && penable;
+    wire        apb_acc  = psel && penable;          /* ACCESS phase */
     wire        apb_wr   = apb_acc &&  pwrite;
 
     logic mapped;
@@ -136,10 +102,10 @@ module regfile
         endcase
     end
 
-    assign pready  = 1'b1;
+    assign pready  = 1'b1;                           /* no wait states */
     assign pslverr = apb_acc && !mapped;
 
-    // ---------------- Thanh ghi ----------------
+    /* registers */
     logic                 enable_r, cap_enable_r;
     logic [7:0]           irq_en_r;
     logic [15:0]          cnt_isp_ovf, cnt_frame_err, cnt_bus_err, cnt_stale, cnt_invalid;
@@ -152,7 +118,7 @@ module regfile
     logic [7:0]           drop_roi_id, drop_frame_id;
     logic                 drop_reason, drop_valid;
 
-    // Descriptor dựng từ các thanh ghi tạm
+    /* descriptor built from the staging registers ROI_POS / ROI_DIM / ROI_ID */
     u02_roi_desc_t staged;
     always_comb begin
         staged          = '0;
@@ -204,6 +170,7 @@ module regfile
             q_push  <= 1'b0;
             cpl_pop <= apb_wr && (addr == A_CPL_POP) && pwdata[0] && cpl_valid;
 
+            /* saturating event counters */
             if (evt_isp_ovf   && cnt_isp_ovf   != '1) cnt_isp_ovf   <= cnt_isp_ovf   + 1'b1;
             if (evt_frame_err && cnt_frame_err != '1) cnt_frame_err <= cnt_frame_err + 1'b1;
             if (evt_bus_err   && cnt_bus_err   != '1) cnt_bus_err   <= cnt_bus_err   + 1'b1;
@@ -236,14 +203,13 @@ module regfile
                 endcase
             end
 
-            // Push: chụp descriptor tại thời điểm ghi, kiểm tra hợp lệ
+            /* push: capture the descriptor at the time of the write, after the check */
             if (push_ok) begin
                 q_desc <= staged;
                 q_push <= 1'b1;
             end
 
-            // ROI bị bỏ gần nhất (APB push và scheduler không trùng chu kỳ
-            // trong thực tế; nếu trùng, ghi nhận ROI INVALID)
+            /* last dropped ROI */
             if (push_bad) begin
                 drop_roi_id   <= staged.roi_id;
                 drop_frame_id <= staged.frame_id;
@@ -256,7 +222,7 @@ module regfile
                 drop_valid    <= 1'b1;
             end
 
-            // Cờ sticky: sự kiện mới được ưu tiên hơn lệnh xóa W1C cùng chu kỳ
+            /* sticky flags: a new event wins over a W1C clear in the same cycle */
             st_done  <= hw_done    | (st_done  & ~(w1c & pwdata[1]));
             st_ovf   <= q_overflow | (st_ovf   & ~(w1c & pwdata[4]));
             st_inv   <= push_bad   | (st_inv   & ~(w1c & pwdata[5]));
@@ -264,7 +230,7 @@ module regfile
         end
     end
 
-    // ---------------- Đọc ----------------
+    /* read mux */
     always_comb begin
         prdata = 32'h0;
         if (psel && !pwrite) begin
@@ -299,6 +265,7 @@ module regfile
     assign cfg_pad_val    = pad_val_r;
     assign cfg_ibuf_n     = ibuf_n_r;
 
+    /* interrupt = any enabled sticky flag, or a completion waiting */
     assign irq = (st_done & irq_en_r[1]) | (st_ovf & irq_en_r[4]) | (st_inv & irq_en_r[5]) |
                  (st_stale & irq_en_r[6]) | (cpl_valid & irq_en_r[7]);
 

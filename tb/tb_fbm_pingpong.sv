@@ -1,19 +1,6 @@
 `timescale 1ns / 1ps
 
-// =====================================================================
-// tb_fbm_pingpong: kiểm frame_buf_mgr 2 buffer (ping-pong) bằng mô hình
-// tham chiếu giữ thứ tự commit chính xác (số thứ tự 64 bit, không tràn).
-//
-// Mỗi lần alloc:
-//   - còn buffer FREE  -> phải chọn FREE chỉ số nhỏ nhất
-//   - không còn FREE   -> phải thu hồi buffer READY cũ nhất không bị đọc
-//   - không có buffer nào hợp lệ -> phải từ chối (alloc_ok = 0)
-// Pha 1: 70.000 khung liên tiếp (writer ghi, không có reader) - vượt mốc
-//        65.536 khung từng gây lỗi tràn bộ đếm tuổi ở bản 3 buffer.
-// Pha 2: reader giữ (READING) khung mới nhất trong 70.000 khung tiếp theo
-//        rồi nhả; khung đó phải là khung bị thu hồi tiếp theo vì nó cũ nhất.
-// Pha 3: ngẫu nhiên alloc / commit / abort / acquire / release (1 reader).
-// =====================================================================
+// tb_fbm_pingpong - frame buffer manager against a reference model, 2 x 70,000 frames plus random operations
 module tb_fbm_pingpong;
     import u02_pkg::*;
 
@@ -36,10 +23,9 @@ module tb_fbm_pingpong;
 
     frame_buf_mgr dut (.*);
 
-    // ---------------- Mô hình tham chiếu ----------------
     int m_st  [NUM_FB];          // 0 FREE, 1 WRITING, 2 READY, 3 READING
     int m_rc  [NUM_FB];
-    longint m_seq [NUM_FB];      // số thứ tự commit (64 bit, không tràn)
+    longint m_seq [NUM_FB];
     longint seq_cnt;
 
     int errors, n_alloc, first_err_frame;
@@ -55,18 +41,17 @@ module tb_fbm_pingpong;
 
     task automatic step(); @(posedge clk); #1; endtask
 
-    // Cấp 1 buffer + kiểm tra lựa chọn. Trả về chỉ số được cấp (-1 nếu bị từ chối)
     task automatic do_alloc(output int idx);
         int e;
         e = exp_alloc();
         alloc_req = 1;
-        #0;                                   // cho mạch tổ hợp ổn định
+        #0;
         #1;
         if ((e < 0) != !alloc_ok || (alloc_ok && int'(alloc_idx) != e)) begin
             errors++;
             if (first_err_frame < 0) first_err_frame = n_alloc;
             if (errors <= 5)
-                $display("  LOI lan alloc thu %0d: DUT chon idx=%0d (ok=%0b), ky vong idx=%0d | st=[%0d %0d] seq=[%0d %0d]",
+                $display("  ERROR alloc %0d: DUT chose idx=%0d (ok=%0b), expected idx=%0d | st=[%0d %0d] seq=[%0d %0d]",
                          n_alloc, alloc_idx, alloc_ok, e, m_st[0], m_st[1], m_seq[0], m_seq[1]);
         end
         idx = alloc_ok ? int'(alloc_idx) : -1;
@@ -91,7 +76,6 @@ module tb_fbm_pingpong;
         m_st[idx] = 0;
     endtask
 
-    // Reader chiếm buffer có fid = f (nếu tra thấy)
     task automatic do_acquire(input logic [7:0] f, output int idx);
         lookup_fid = f;
         acq_req    = 1;
@@ -129,24 +113,22 @@ module tb_fbm_pingpong;
         rst_n = 1;
         step();
 
-        // ---------------- Pha 1 ----------------
+        // phase 1
         run_frames(70000);
-        $display("Pha 1: %0d khung, cnt_committed=%0d (16 bit), loi=%0d, loi dau tien o lan alloc %0d",
+        $display("Phase 1: %0d frames, cnt_committed=%0d (16 bits), errors=%0d, first error at alloc %0d",
                  seq_cnt, cnt_committed, errors, first_err_frame);
 
-        // ---------------- Pha 2: reader giữ khung mới nhất ----------------
         e0 = errors;
         pin_fid = latest_fid;
         do_acquire(pin_fid, pin_idx);
-        if (pin_idx < 0) begin $display("Pha 2: khong acquire duoc khung moi nhat"); errors++; end
+        if (pin_idx < 0) begin $display("Phase 2: cannot acquire the newest frame"); errors++; end
         run_frames(70000);
         do_release(pin_idx);
-        do_alloc(idx);                         // phải thu hồi chính pin_idx (cũ nhất)
-        if (idx != pin_idx) $display("Pha 2: thu hoi idx=%0d, ky vong idx=%0d (khung bi giu lau nhat)", idx, pin_idx);
+        do_alloc(idx);
+        if (idx != pin_idx) $display("Phase 2: recycled idx=%0d, expected idx=%0d", idx, pin_idx);
         if (idx >= 0) do_commit(idx);
-        $display("Pha 2: loi them=%0d", errors - e0);
+        $display("Phase 2: new errors=%0d", errors - e0);
 
-        // ---------------- Pha 3: ngẫu nhiên ----------------
         e0 = errors;
         begin
             int wr_idx, rd_list [$];
@@ -169,11 +151,11 @@ module tb_fbm_pingpong;
                 end
             end
         end
-        $display("Pha 3: loi them=%0d", errors - e0);
+        $display("Phase 3: new errors=%0d", errors - e0);
 
-        $display("Thong ke: committed=%0d aborted=%0d recycled=%0d denied=%0d (16 bit)", cnt_committed, cnt_aborted, cnt_recycled, cnt_denied);
+        $display("Counters: committed=%0d aborted=%0d recycled=%0d denied=%0d (16 bits)", cnt_committed, cnt_aborted, cnt_recycled, cnt_denied);
         if (errors == 0) $display("==== tb_fbm_pingpong: PASS ====");
-        else             $display("==== tb_fbm_pingpong: FAIL (%0d loi) ====", errors);
+        else             $display("==== tb_fbm_pingpong: FAIL (%0d errors) ====", errors);
         $finish;
     end
 endmodule
